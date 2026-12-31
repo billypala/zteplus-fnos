@@ -1,0 +1,236 @@
+name: fnOS FPK
+
+on:
+  schedule:
+    # 每 3 小时检查一次上游 main（UTC 的 00:17 / 03:17 / ... / 21:17）
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "上游 SHA 未变化时也强制重新打包发布"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fnos-fpk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: MiohalationM/zteplus
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Detect upstream update
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "+refs/heads/main:refs/remotes/upstream/main"
+          SHA="$(git rev-parse upstream/main)"
+          SHORT="${SHA:0:7}"
+          VER="$(git ls-tree --name-only upstream/main docs/versions/ | sed -n 's#.*/v\([0-9][0-9.]*\)\.md#\1#p' | sort -V | tail -n 1)"
+          if [ -z "$VER" ]; then
+            echo "::error::cannot detect upstream version from docs/versions/v*.md"
+            exit 1
+          fi
+          TAG="fnos-v${VER}-${SHORT}"
+          PREV_SHA=""
+          if [ -f .fnos-build-state.json ]; then
+            PREV_SHA="$(python3 -c 'import json; print(json.load(open(".fnos-build-state.json", encoding="utf-8")).get("upstream_sha", ""))')"
+          fi
+          SKIP=false
+          if [ "$PREV_SHA" = "$SHA" ] && [ "${FORCE:-false}" != "true" ]; then
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              SKIP=true
+            else
+              echo "状态文件 SHA 与上游一致，但 Release $TAG 不存在，继续构建。"
+            fi
+          fi
+          {
+            echo "sha=$SHA"
+            echo "short=$SHORT"
+            echo "ver=$VER"
+            echo "tag=$TAG"
+            echo "prev_sha=$PREV_SHA"
+            echo "skip=$SKIP"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### 上游检查"
+            echo ""
+            echo "- 上游提交：\`$SHA\`"
+            echo "- 上游版本：\`v$VER\`"
+            echo "- 上次构建：\`${PREV_SHA:-<none>}\`"
+            echo "- 发布标签：\`$TAG\`"
+            echo "- 跳过构建：\`$SKIP\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SKIP" = "true" ]; then
+            echo "上游无新提交且 Release 已存在，跳过构建。"
+          else
+            echo "将同步上游并构建 v${VER} (${SHORT})。"
+          fi
+
+      - name: Merge upstream main
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          BEFORE="$(git rev-parse HEAD)"
+          git merge --no-edit upstream/main
+          AFTER="$(git rev-parse HEAD)"
+          echo "merge: $BEFORE -> $AFTER"
+          git log -1 --format='%h %s'
+
+      - name: Set up Go
+        if: steps.upstream.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: src/zteplus/go.mod
+          cache: false
+
+      - name: Install fnpack
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          sudo curl -fsSL --retry 3 --retry-delay 2 -o /usr/local/bin/fnpack "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
+          sudo chmod 755 /usr/local/bin/fnpack
+          fnpack --help >/dev/null
+          echo "fnpack installed: $(ls -l /usr/local/bin/fnpack)"
+
+      - name: Restore fnOS developer certificate
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          FNOS_DEV_KEY_B64: ${{ secrets.FNOS_DEV_KEY_B64 }}
+          FNOS_DEV_CRT_B64: ${{ secrets.FNOS_DEV_CRT_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FNOS_DEV_KEY_B64:-}" ] || [ -z "${FNOS_DEV_CRT_B64:-}" ]; then
+            echo "::error::missing FNOS_DEV_KEY_B64 / FNOS_DEV_CRT_B64 repository secrets"
+            exit 1
+          fi
+          umask 077
+          CERT_DIR="$RUNNER_TEMP/fnos-cert"
+          mkdir -p "$CERT_DIR"
+          printf '%s' "$FNOS_DEV_KEY_B64" | base64 -d > "$CERT_DIR/developer.key"
+          printf '%s' "$FNOS_DEV_CRT_B64" | base64 -d > "$CERT_DIR/developer.crt"
+          echo "CERT_DIR=$CERT_DIR" >> "$GITHUB_ENV"
+          echo "certificate restored to $CERT_DIR"
+
+      - name: Build FPK
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          FNPACK_BIN: fnpack
+        run: |
+          set -euo pipefail
+          FNPACK_KEY="$CERT_DIR/developer.key" \
+          FNPACK_CERT="$CERT_DIR/developer.crt" \
+          python3 fnos/build.py \
+            --version "${{ steps.upstream.outputs.ver }}" \
+            --upstream-sha "${{ steps.upstream.outputs.sha }}"
+          cat dist/SHA256SUMS.txt
+          cat dist/build-meta.json
+
+      - name: Push merged main
+        if: steps.upstream.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          git push origin HEAD:main
+
+      - name: Publish GitHub Release
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.upstream.outputs.tag }}"
+          VER="${{ steps.upstream.outputs.ver }}"
+          SHA="${{ steps.upstream.outputs.sha }}"
+          SHORT="${{ steps.upstream.outputs.short }}"
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "ZTEPlus v${VER} 的 fnOS（飞牛）FPK 安装包（x86_64），由 GitHub Actions 跟随上游 main 自动打包发布。"
+            echo ""
+            echo "- 上游仓库：https://github.com/${UPSTREAM_REPO}"
+            echo "- 上游版本：v${VER}"
+            echo "- 上游提交：\`${SHA}\`"
+            echo "- 构建工作流：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "## 安装"
+            echo ""
+            echo "1. 在 fnOS 应用中心选择「手动安装」，上传 \`zteplus.fpk\`（开发者自签名证书，App Center 会提示确认指纹）。"
+            echo "2. 安装后桌面出现 ZTEPlus 图标，默认监听 9099 端口（\`http://<NAS>:9099\`）。"
+            echo "3. 首次访问请设置面板管理员密码；应用以 \`-no-clock-write\` 运行，不会修改 NAS 系统时间。"
+            echo ""
+            echo "## 校验"
+            echo ""
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > "$NOTES"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传构建产物。"
+            gh release upload "$TAG" dist/zteplus.fpk dist/SHA256SUMS.txt dist/build-meta.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/zteplus.fpk dist/SHA256SUMS.txt dist/build-meta.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$(git rev-parse HEAD)" \
+              --title "ZTEPlus v${VER} fnOS FPK (${SHORT})" \
+              --notes-file "$NOTES"
+          fi
+
+      - name: Update build state
+        if: steps.upstream.outputs.skip != 'true'
+        env:
+          UP_SHA: ${{ steps.upstream.outputs.sha }}
+          UP_VER: ${{ steps.upstream.outputs.ver }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+
+          root = pathlib.Path(".")
+          meta = json.loads((root / "dist" / "build-meta.json").read_text(encoding="utf-8"))
+          state = {
+              "upstream_repo": os.environ["UPSTREAM_REPO"],
+              "upstream_sha": os.environ["UP_SHA"],
+              "upstream_version": os.environ["UP_VER"],
+              "release_tag": os.environ["TAG"],
+              "fpk_file": meta["file"],
+              "fpk_size": meta["size"],
+              "fpk_sha256": meta["sha256"],
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "workflow_run": os.environ["RUN_URL"],
+          }
+          (root / ".fnos-build-state.json").write_text(
+              json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+          )
+          print(json.dumps(state, ensure_ascii=False, indent=2))
+          PY
+          git add .fnos-build-state.json
+          if git diff --cached --quiet; then
+            echo "build state unchanged"
+          else
+            git commit -m "chore(fnos): publish ${TAG}"
+            git push origin HEAD:main
+          fi

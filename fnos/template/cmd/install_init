@@ -1,0 +1,5 @@
+#!/bin/bash
+
+### Install hook: nothing to prepare before installation.
+
+exit 0

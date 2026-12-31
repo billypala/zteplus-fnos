@@ -1,0 +1,8 @@
+#!/bin/bash
+
+### Post-install: prepare persistent data and runtime directories.
+
+mkdir -p "${TRIM_PKGVAR}/data" "${TRIM_PKGVAR}/run" 2>/dev/null
+chmod 700 "${TRIM_PKGVAR}/data" 2>/dev/null
+
+exit 0

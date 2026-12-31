@@ -1,0 +1,12 @@
+{
+  "upstream_repo": "MiohalationM/zteplus",
+  "upstream_sha": "f43c85e95957f878bef32da2adba02a62062f261",
+  "upstream_version": "2.4.3",
+  "release_tag": "",
+  "fpk_file": "",
+  "fpk_size": 0,
+  "fpk_sha256": "",
+  "built_at": "",
+  "workflow_run": "",
+  "note": "Bootstrap baseline: fork point before the first fnOS FPK workflow run. The workflow will overwrite this file after each successful publish."
+}

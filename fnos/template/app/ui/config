@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "zteplus.main": {
+      "title": "ZTEPlus",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "9099",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

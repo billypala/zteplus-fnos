@@ -1,0 +1,17 @@
+appname=zteplus
+version={{VERSION}}
+display_name=ZTEPlus
+desc={{DESC}}
+source=thirdparty
+platform=x86
+maintainer=billypala
+maintainer_url=https://github.com/billypala
+distributor=billypala
+distributor_url=https://github.com/billypala
+desktop_uidir=ui
+desktop_applaunchname=zteplus.main
+os_min_version=1.2.0
+ctl_stop=true
+checkport=false
+service_port=9099
+changelog={{CHANGELOG}}
