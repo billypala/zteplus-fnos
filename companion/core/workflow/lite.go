@@ -37,6 +37,8 @@ const (
 	liteMasterStopPath     = LiteDir + "/stop.sh"
 	liteBinStartPath       = LiteBinDir + "/start.sh"
 	liteBinStopPath        = LiteBinDir + "/stop.sh"
+	liteStockOwdptsBinPath = LiteHookDir + "/bin/owdpts"
+	liteHookProbePath      = LiteHookMount + "/.zteplus-write-probe"
 	litePendingPath        = LiteConfigPath + ".pending"
 	liteBinMD5Path         = LiteBinaryXZ + ".md5"
 	liteDropbearPIDFile    = "/var/run/dropbear-lite.pid"
@@ -854,10 +856,78 @@ func isRemoteDiskWriteError(out, errOut string) bool {
 		strings.Contains(low, "failure writing output")
 }
 
-// preflightLiteHookPartition checks /owdptsplugin/bin mount mode and available
-// space before deploying Lite SSH hook files so full or read-only mtd10
-// partitions fail fast with a clear diagnosis even over reused LAN Telnet.
+func stopStockOwdptsBody() string {
+	// Match only the stock Wanchen (owdpts) binary by argv[0] so stock
+	// owdplugind (the plugin manager daemon) is never signalled.
+	return `k(){ h=0; for p in /proc/[0-9]*; do i=${p#/proc/}; [ "$i" = "$$" ]||[ "$i" = "$PPID" ]&&continue; [ -r "$p/cmdline" ]||continue; case "$(tr "\000" "\n" < "$p/cmdline" 2>/dev/null|sed -n 1p)" in /owdptsplugin/bin/owdpts/bin/owdpts|*/owdpts/bin/owdpts|owdpts) kill "$1" "$i" 2>/dev/null&&h=1||:;; esac; done; return $h; }; if ! k -TERM; then sleep 1; k -KILL; fi; true`
+}
+
+// reclaimStockOwdptsPayload stops any running stock Wanchen (owdpts) process
+// and removes its ~283 KiB binary (/owdptsplugin/bin/owdpts/bin/owdpts) from
+// the 640 KiB mtd10 JFFS2 partition. Lite SSH replaces the owdpts start/stop
+// hook scripts anyway, and restoring stock with OwdptsplugindEnable=1 lets
+// owdplugind re-download the stock binary automatically.
+func reclaimStockOwdptsPayload(ctx context.Context, tr Transport, emit ProgressFunc) (bool, error) {
+	exists, err := remoteFileExists(ctx, tr, liteStockOwdptsBinPath)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	if emit != nil {
+		Emit(emit, StepPreflight, TotalSteps, "检测到原厂玩辰插件占用挂钩分区，正在停服并清理以释放空间", liteStockOwdptsBinPath, LevelWarn, 41)
+	}
+	if _, _, _, stopErr := runWithMinTimeout(ctx, tr, stopStockOwdptsBody(), liteTelnetWriteTimeout); stopErr != nil {
+		return false, stopErr
+	}
+	out, errOut, code, err := runWithMinTimeout(ctx, tr, "rm -f "+shellQuote(liteStockOwdptsBinPath)+" && sync", liteTelnetWriteTimeout)
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("workflow: 清理原厂玩辰二进制 %s 失败（rc=%d%s）",
+			liteStockOwdptsBinPath, code, remoteErrDetail(out, errOut))
+	}
+	return true, nil
+}
+
+// probeLiteHookWritable performs a tiny real write+unlink probe on
+// /owdptsplugin/bin. On 640 KiB (5 x 128 KiB erase-block) JFFS2 partitions such
+// as E2631 mtd10, `df` can still report ~132 KiB available while actual writes
+// already fail with ENOSPC once stock owdpts (~283 KiB) consumes the remaining
+// non-GC erase blocks.
+func probeLiteHookWritable(ctx context.Context, tr Transport, dfFree int64, dfOK bool) error {
+	q := shellQuote(liteHookProbePath)
+	cmd := fmt.Sprintf("if printf 'zteplus\\n' > %s; then rm -f %s; else rc=$?; rm -f %s 2>/dev/null; exit $rc; fi", q, q, q)
+	out, errOut, code, err := runWithMinTimeout(ctx, tr, cmd, liteTelnetWriteTimeout)
+	if err != nil {
+		return err
+	}
+	if code == 0 {
+		return nil
+	}
+	if isRemoteNoSpaceError(out, errOut) {
+		if dfOK {
+			return fmt.Errorf("%w: 自启挂钩分区 %s 实际试写失败（df 显示剩余 %s，但 JFFS2 可用擦除块已耗尽，请检查原厂插件是否占满该分区，rc=%d%s）",
+				ErrFlashFloor, LiteHookMount, humanBytes(dfFree), code, remoteErrDetail(out, errOut))
+		}
+		return fmt.Errorf("%w: 自启挂钩分区 %s 实际试写失败（JFFS2 可用擦除块不足，rc=%d%s）",
+			ErrFlashFloor, LiteHookMount, code, remoteErrDetail(out, errOut))
+	}
+	return fmt.Errorf("workflow: 自启挂钩分区 %s 试写失败（rc=%d%s）",
+		LiteHookMount, code, remoteErrDetail(out, errOut))
+}
+
+// preflightLiteHookPartition checks /owdptsplugin/bin mount mode, available
+// space, and actual writability before deploying Lite SSH hook files so full or
+// read-only mtd10 partitions fail fast with a clear diagnosis even over reused
+// LAN Telnet.
 func preflightLiteHookPartition(ctx context.Context, tr Transport) error {
+	return preflightLiteHookPartitionWithEmit(ctx, tr, nil)
+}
+
+func preflightLiteHookPartitionWithEmit(ctx context.Context, tr Transport, emit ProgressFunc) error {
 	mountCmd := `awk '$2=="/owdptsplugin/bin"||$2=="/owdptsplugin"||$2=="/"{print $2,$4}' /proc/mounts 2>/dev/null`
 	out, _, code, err := runWithMinTimeout(ctx, tr, mountCmd, liteTelnetWriteTimeout)
 	if err != nil {
@@ -886,20 +956,37 @@ func preflightLiteHookPartition(ctx context.Context, tr Transport) error {
 		}
 	}
 
-	free, dfErr := dfBytes(ctx, tr, LiteHookMount)
-	if dfErr != nil {
-		if isRetryableTelnetError(dfErr) || ctx.Err() != nil {
-			return dfErr
+	checkSpaceAndWrite := func() error {
+		free, dfErr := dfBytes(ctx, tr, LiteHookMount)
+		dfOK := false
+		if dfErr != nil {
+			if isRetryableTelnetError(dfErr) || ctx.Err() != nil {
+				return dfErr
+			}
+		} else {
+			dfOK = true
+			if free < liteHookMinFreeBytes {
+				return fmt.Errorf("%w: 自启挂钩分区 %s 剩余空间不足（当前仅剩 %s，写入自启挂钩至少需 %s，请检查该分区是否已被原厂插件占满）",
+					ErrFlashFloor, LiteHookMount, humanBytes(free), humanBytes(liteHookMinFreeBytes))
+			}
 		}
-		// If BusyBox df does not report /owdptsplugin/bin on a given firmware,
-		// defer to the actual write command (which now surfaces the exact errno).
+		return probeLiteHookWritable(ctx, tr, free, dfOK)
+	}
+
+	checkErr := checkSpaceAndWrite()
+	if checkErr == nil {
 		return nil
 	}
-	if free < liteHookMinFreeBytes {
-		return fmt.Errorf("%w: 自启挂钩分区 %s 剩余空间不足（当前仅剩 %s，写入自启挂钩至少需 %s，请检查该分区是否已被原厂插件占满）",
-			ErrFlashFloor, LiteHookMount, humanBytes(free), humanBytes(liteHookMinFreeBytes))
+	if errors.Is(checkErr, ErrFlashFloor) {
+		reclaimed, rErr := reclaimStockOwdptsPayload(ctx, tr, emit)
+		if rErr != nil {
+			return rErr
+		}
+		if reclaimed {
+			return checkSpaceAndWrite()
+		}
 	}
-	return nil
+	return checkErr
 }
 
 type liteHTTPPullStateKey struct{}
@@ -1948,12 +2035,12 @@ func setupSSHLiteCore(
 			return nil, fmt.Errorf("%w: 部署 Lite SSH 预计占用 %s，%s 剩余 %s，写入后仅剩 %s（底线 %s）",
 				ErrFlashFloor, humanBytes(exactPeak), LiteRoot, humanBytes(free), humanBytes(free-exactPeak), humanBytes(FlashFloorBytes))
 		}
-		if hookPreflightErr := preflightLiteHookPartition(ctx, write); hookPreflightErr != nil {
+		if hookPreflightErr := preflightLiteHookPartitionWithEmit(ctx, write, emit); hookPreflightErr != nil {
 			if telnetBootstrapped && ctx.Err() == nil && isRetryableTelnetError(hookPreflightErr) {
 				if fresh, ok := reconnectOpenTelnet(ctx, write, req, deps, backup); ok {
 					write = fresh
 					lockTransport = fresh
-					hookPreflightErr = preflightLiteHookPartition(ctx, write)
+					hookPreflightErr = preflightLiteHookPartitionWithEmit(ctx, write, emit)
 				} else {
 					write = nil
 					lockTransport = nil
@@ -2332,7 +2419,7 @@ func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dr
 	if err := uploadFileLite(ctx, tr, host, liteAuthorizedKeysPath, authData, 0o600); err != nil {
 		return fmt.Errorf("workflow: 写入 %s 失败: %w", liteAuthorizedKeysPath, err)
 	}
-	files := []struct {
+	statusFiles := []struct {
 		path string
 		data []byte
 		perm uint32
@@ -2341,11 +2428,28 @@ func uploadLiteSSHTreeTracked(ctx context.Context, tr Transport, host string, dr
 		{liteSSHStopPath, []byte(liteSSHStopScript), 0o755},
 		{liteMasterStartPath, []byte(liteMasterStartScript), 0o755},
 		{liteMasterStopPath, []byte(liteMasterStopScript), 0o755},
+	}
+	for _, f := range statusFiles {
+		if err := uploadFileLite(ctx, tr, host, f.path, f.data, f.perm); err != nil {
+			return fmt.Errorf("workflow: 上传 %s 失败: %w", f.path, err)
+		}
+	}
+	// Right before overwriting the owdpts hook scripts on mtd10 (640 KiB JFFS2),
+	// reclaim any leftover stock Wanchen binary so borderline erase blocks cannot
+	// hit ENOSPC mid-deploy even if a single small write probe succeeded.
+	if _, err := reclaimStockOwdptsPayload(ctx, tr, nil); err != nil {
+		return err
+	}
+	hookFiles := []struct {
+		path string
+		data []byte
+		perm uint32
+	}{
 		{LiteHookDir + "/bin/.version", []byte(liteHookVersionContent), 0o644},
 		{LiteHookDir + "/start.sh", []byte(liteHookStartScript), 0o755},
 		{LiteHookDir + "/stop.sh", []byte(liteHookStopScript), 0o755},
 	}
-	for _, f := range files {
+	for _, f := range hookFiles {
 		if err := uploadFileLite(ctx, tr, host, f.path, f.data, f.perm); err != nil {
 			return fmt.Errorf("workflow: 上传 %s 失败: %w", f.path, err)
 		}

@@ -590,3 +590,184 @@ func TestSetupSSHLitePreflightsOwdptsPartitionOverReusedTelnet(t *testing.T) {
 		})
 	}
 }
+
+func TestPreflightAndUploadLiteHookReclaimStockOwdpts(t *testing.T) {
+	origHook := liteEphemeralServerHook
+	liteEphemeralServerHook = makeLoopbackHTTPPullHook(t)
+	defer func() { liteEphemeralServerHook = origHook }()
+
+	t.Run("jffs2_enospc_despite_df_132k_without_stock_binary_fails_as_flash_floor", func(t *testing.T) {
+		workDir := t.TempDir()
+		blob := syntheticE2631ConfigBlob(t, true)
+		sh := newLiteFakeShell(4700)
+		sh.firmware = "V1.0.0.8B8.8000"
+		sh.hookFreeKB = 132
+		sh.hookFreeKBSet = true
+
+		tr := &customResultTransport{
+			Transport: sh,
+			onCmd: func(cmd string) (string, string, int, error, bool) {
+				if strings.Contains(cmd, liteHookProbePath) {
+					return "", "sh: can't create /owdptsplugin/bin/.zteplus-write-probe: No space left on device", 1, nil, true
+				}
+				return "", "", 0, nil, false
+			},
+		}
+		web := &fakeWeb{
+			password:   "stock-admin-password",
+			configBlob: blob,
+			deviceInfo: WebDeviceInfo{Model: "ZXHN E2631", Firmware: "V1.0.0.8B8.8000"},
+		}
+		deps := Deps{
+			NewWeb:     func(Request) WebAPI { return web },
+			OpenSSH:    func(context.Context, Request) (Transport, error) { return nil, errors.New("ssh closed") },
+			OpenTelnet: func(context.Context, Request) (Transport, error) { return tr, nil },
+			Probe:      func(_ context.Context, _ string, port int, _ time.Duration) bool { return port == TelnetPort },
+			Sleep:      func(context.Context, time.Duration) error { return nil },
+		}
+		req := Request{
+			Host:        "192.168.5.1",
+			ProfileID:   "e2631",
+			WebPassword: "stock-admin-password",
+			WorkDir:     workDir,
+			SSHKeyPath:  filepath.Join(workDir, "keys", "zteplus_ed25519"),
+		}
+		_, err := SetupSSH(context.Background(), req, deps, SetupSSHOptions{LockUpgrade: true}, nil)
+		if !errors.Is(err, ErrFlashFloor) {
+			t.Fatalf("SetupSSH err = %v, want ErrFlashFloor", err)
+		}
+		if !strings.Contains(err.Error(), "132") || !strings.Contains(err.Error(), "擦除块") {
+			t.Fatalf("SetupSSH err = %v, want df/erase-block detail", err)
+		}
+		if len(sh.files[liteDropbearXZPath]) != 0 || len(sh.files[LiteHookDir+"/bin/.version"]) != 0 {
+			t.Fatalf("SetupSSH wrote files despite mtd10 write-probe ENOSPC")
+		}
+	})
+
+	t.Run("jffs2_enospc_auto_reclaims_stock_owdpts_binary_and_recovers", func(t *testing.T) {
+		sh := newLiteFakeShell(4700)
+		sh.hookFreeKB = 132
+		sh.hookFreeKBSet = true
+		sh.files[liteStockOwdptsBinPath] = bytes.Repeat([]byte("W"), 1024)
+
+		var sawStopStock bool
+		var sawProbeBeforeReclaim bool
+		var sawProbeAfterReclaim bool
+		tr := &customResultTransport{
+			Transport: sh,
+			onCmd: func(cmd string) (string, string, int, error, bool) {
+				if strings.Contains(cmd, "/owdptsplugin/bin/owdpts/bin/owdpts|*/owdpts/bin/owdpts|owdpts") {
+					sawStopStock = true
+					if strings.Contains(cmd, "owdplugind") {
+						t.Errorf("stopStockOwdptsBody must never target owdplugind: %s", cmd)
+					}
+					return "", "", 0, nil, true
+				}
+				if strings.Contains(cmd, liteHookProbePath) {
+					sh.mu.Lock()
+					_, stockStillPresent := sh.files[liteStockOwdptsBinPath]
+					sh.mu.Unlock()
+					if stockStillPresent {
+						sawProbeBeforeReclaim = true
+						return "", "sh: can't create /owdptsplugin/bin/.zteplus-write-probe: No space left on device", 1, nil, true
+					}
+					sawProbeAfterReclaim = true
+					return "", "", 0, nil, true
+				}
+				if strings.HasPrefix(cmd, "rm -f ") && strings.Contains(cmd, liteStockOwdptsBinPath) {
+					sh.mu.Lock()
+					delete(sh.files, liteStockOwdptsBinPath)
+					sh.hookFreeKB = 228
+					sh.mu.Unlock()
+					return "", "", 0, nil, true
+				}
+				return "", "", 0, nil, false
+			},
+		}
+
+		var events []Event
+		err := preflightLiteHookPartitionWithEmit(context.Background(), tr, func(ev Event) {
+			events = append(events, ev)
+		})
+		if err != nil {
+			t.Fatalf("preflightLiteHookPartitionWithEmit = %v, want nil after reclaiming stock owdpts", err)
+		}
+		if !sawProbeBeforeReclaim || !sawStopStock || !sawProbeAfterReclaim {
+			t.Fatalf("unexpected sequence: probeBefore=%v stopStock=%v probeAfter=%v",
+				sawProbeBeforeReclaim, sawStopStock, sawProbeAfterReclaim)
+		}
+		if _, stillThere := sh.files[liteStockOwdptsBinPath]; stillThere {
+			t.Fatalf("expected stock binary %s removed", liteStockOwdptsBinPath)
+		}
+		foundNotice := false
+		for _, ev := range events {
+			if strings.Contains(ev.Title, "玩辰") {
+				foundNotice = true
+				break
+			}
+		}
+		if !foundNotice {
+			t.Fatalf("expected progress warning notice about reclaiming stock owdpts, got %v", events)
+		}
+	})
+
+	t.Run("upload_reclaims_leftover_stock_owdpts_before_writing_hook_files", func(t *testing.T) {
+		sh := newLiteFakeShell(4700)
+		sh.files[liteStockOwdptsBinPath] = bytes.Repeat([]byte("S"), 512)
+		var stockRemovedBeforeVersion bool
+
+		tr := &customResultTransport{
+			Transport: sh,
+			onCmd: func(cmd string) (string, string, int, error, bool) {
+				if strings.Contains(cmd, LiteHookDir+"/bin/.version") && strings.HasPrefix(cmd, "curl ") {
+					sh.mu.Lock()
+					_, stillPresent := sh.files[liteStockOwdptsBinPath]
+					sh.mu.Unlock()
+					stockRemovedBeforeVersion = !stillPresent
+				}
+				return "", "", 0, nil, false
+			},
+		}
+
+		xz, err := EmbeddedDropbearARM5XZ()
+		if err != nil {
+			t.Fatalf("EmbeddedDropbearARM5XZ: %v", err)
+		}
+		if err := uploadLiteSSHTree(context.Background(), tr, "127.0.0.1", xz, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@local", true); err != nil {
+			t.Fatalf("uploadLiteSSHTree: %v", err)
+		}
+		if !stockRemovedBeforeVersion {
+			t.Fatal("expected leftover stock /owdptsplugin/bin/owdpts/bin/owdpts to be removed before uploading .version")
+		}
+		if _, stillThere := sh.files[liteStockOwdptsBinPath]; stillThere {
+			t.Fatalf("expected stock binary %s to be deleted", liteStockOwdptsBinPath)
+		}
+		if string(sh.files[LiteHookDir+"/bin/.version"]) != liteHookVersionContent {
+			t.Fatalf(".version = %q, want %q", sh.files[LiteHookDir+"/bin/.version"], liteHookVersionContent)
+		}
+	})
+
+	t.Run("read_only_probe_failure_does_not_delete_stock_owdpts", func(t *testing.T) {
+		sh := newLiteFakeShell(4700)
+		sh.hookFreeKB = 256
+		sh.hookFreeKBSet = true
+		sh.files[liteStockOwdptsBinPath] = []byte("stock")
+
+		tr := &customResultTransport{
+			Transport: sh,
+			onCmd: func(cmd string) (string, string, int, error, bool) {
+				if strings.Contains(cmd, liteHookProbePath) {
+					return "", "sh: can't create /owdptsplugin/bin/.zteplus-write-probe: Read-only file system", 1, nil, true
+				}
+				return "", "", 0, nil, false
+			},
+		}
+		err := preflightLiteHookPartitionWithEmit(context.Background(), tr, nil)
+		if err == nil || errors.Is(err, ErrFlashFloor) || !strings.Contains(err.Error(), "Read-only file system") {
+			t.Fatalf("preflight read-only err = %v, want non-floor Read-only file system error", err)
+		}
+		if _, stillThere := sh.files[liteStockOwdptsBinPath]; !stillThere {
+			t.Fatal("read-only probe error must not delete stock owdpts binary")
+		}
+	})
+}
