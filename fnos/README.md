@@ -92,4 +92,7 @@ fnos/
 ## 已验证环境
 
 - fnOS 1.2.1202（x86_64，J3455）：本地构建的 `zteplus.fpk` 安装成功，应用状态 `running`，`http://<NAS>:9099/` 返回 200，`/api/v1/auth/state` 返回 `setup_required=true`、版本 `v2.4.3-fnos`；应用中心停止/启动后端口与接口恢复正常；Edge 无头冒烟测试无控制台错误、无失败请求。
-- GitHub Actions 构建产物与自动发布流程验证结果见仓库 Actions 运行记录与 `.fnos-build-state.json`。
+- GitHub Actions 首次运行（手动触发，fork 基线 `f43c85e`）：检测到上游新提交（`3077c31` 等 3 个提交）→ 自动合并 → Go 1.26.0 + fnpack 1.3.4 打包并签名 → 发布 Release `fnos-v2.4.3-3077c31`（`zteplus.fpk` SHA-256 `efc4da9fa8e7949871708821b490d73af3bdf714027510241914001b54eb5258`）→ 回写状态文件。
+- 该 Release 产物下载后哈希与 `SHA256SUMS.txt` 一致；卸载旧包后用 CI 产物全新安装到 fnOS 成功：应用 `running`、端口 9099 可访问、登录页浏览器无头冒烟通过（无 console 错误 / 失败请求）、应用中心停止与启动均正常。
+- 上游未变化时再次触发：检测步骤判定「上游无新提交且 Release 已存在」，跳过合并/构建/发布，未产生新提交或 Release。
+- fork 的定时任务默认处于关闭状态：本仓库已通过 API 显式启用（`PUT /actions/workflows/{id}/enable`）；若 GitHub 后续因 fork 或 60 天无活动自动停用，需在 Actions 页面或 API 重新启用。
