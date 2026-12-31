@@ -1,12 +1,11 @@
 {
   "upstream_repo": "MiohalationM/zteplus",
-  "upstream_sha": "f43c85e95957f878bef32da2adba02a62062f261",
+  "upstream_sha": "3077c3117193208689a7fa165bb58601c462c2ea",
   "upstream_version": "2.4.3",
-  "release_tag": "",
-  "fpk_file": "",
-  "fpk_size": 0,
-  "fpk_sha256": "",
-  "built_at": "",
-  "workflow_run": "",
-  "note": "Bootstrap baseline: fork point before the first fnOS FPK workflow run. The workflow will overwrite this file after each successful publish."
+  "release_tag": "fnos-v2.4.3-3077c31",
+  "fpk_file": "zteplus.fpk",
+  "fpk_size": 6253978,
+  "fpk_sha256": "efc4da9fa8e7949871708821b490d73af3bdf714027510241914001b54eb5258",
+  "built_at": "2026-12-31T04:31:22Z",
+  "workflow_run": "https://github.com/billypala/zteplus-fnos/actions/runs/52901754509"
 }
