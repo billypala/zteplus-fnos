@@ -1,11 +1,11 @@
 {
   "upstream_repo": "MiohalationM/zteplus",
-  "upstream_sha": "3077c3117193208689a7fa165bb58601c462c2ea",
+  "upstream_sha": "fde43bfe63f93fccb022765ca8863e579fc69aea",
   "upstream_version": "2.4.3",
-  "release_tag": "fnos-v2.4.3-3077c31",
+  "release_tag": "fnos-v2.4.3-fde43bf",
   "fpk_file": "zteplus.fpk",
-  "fpk_size": 6253978,
-  "fpk_sha256": "efc4da9fa8e7949871708821b490d73af3bdf714027510241914001b54eb5258",
-  "built_at": "2026-12-31T04:31:22Z",
-  "workflow_run": "https://github.com/billypala/zteplus-fnos/actions/runs/52901754509"
+  "fpk_size": 6268142,
+  "fpk_sha256": "ce65a53de9f7c8b186e7f5e890dd8af7e06365239d3b29df38d48c2e4e415b29",
+  "built_at": "2026-12-31T14:39:56Z",
+  "workflow_run": "https://github.com/billypala/zteplus-fnos/actions/runs/52983399538"
 }
