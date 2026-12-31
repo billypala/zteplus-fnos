@@ -1,9 +1,10 @@
 name: fnOS FPK
+# 自动打包：定时检查上游 main，有更新时合并、构建并发布 fnOS FPK（说明见 fnos/README.md）。
 
 on:
   schedule:
     # 每 3 小时检查一次上游 main（UTC 的 00:17 / 03:17 / ... / 21:17）
-    - cron: "*/5 * * * *"
+    - cron: "17 */3 * * *"
   workflow_dispatch:
     inputs:
       force:
