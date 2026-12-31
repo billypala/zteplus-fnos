@@ -4,7 +4,7 @@ name: fnOS FPK
 on:
   schedule:
     # 每 3 小时检查一次上游 main（UTC 的 00:17 / 03:17 / ... / 21:17）
-    - cron: "17 */3 * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       force:
