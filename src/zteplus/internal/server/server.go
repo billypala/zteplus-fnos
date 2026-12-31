@@ -29,6 +29,7 @@ import (
 // Config wires the HTTP layer.
 type Config struct {
 	Restart        func()
+	Reboot         func()
 	Listen         string
 	PanelDir       string
 	SessionTTL     time.Duration
@@ -67,6 +68,7 @@ type Server struct {
 	backupGate           sync.Mutex
 	feedGate             sync.Mutex
 	rpkgGate             sync.Mutex
+	powerPending         atomic.Bool
 	pluginUpdateCheckMu  sync.Mutex
 	pluginUpdateChecking bool
 	pluginUpdateSeq      atomic.Uint64
@@ -292,6 +294,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/system/network-summary", s.authRead(s.handleNetworkSummary))
 	mux.HandleFunc("POST /api/v1/system/doctor", s.authMutate(s.handleDoctor))
 	mux.HandleFunc("POST /api/v1/system/diagnostics/export", s.authMutate(s.handleDiagnostics))
+	mux.HandleFunc("POST /api/v1/system/restart", s.authMutate(s.handleSystemRestart))
+	mux.HandleFunc("POST /api/v1/system/reboot", s.authMutate(s.handleSystemReboot))
 
 	// Lightweight DNS optimiser.
 	mux.HandleFunc("GET /api/v1/dns", s.authRead(s.handleDNS))
@@ -1581,6 +1585,7 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 			"cpk_plugins":         false, "rpkg_plugins": signed, "timeline": events,
 			"ipv6_guard": true, "wol": true,
 			"ha_bridge": true, "telemetry_sse": true, "ai_mcp": true, "stock_tuning": stockTuningSupported,
+			"service_restart": s.cfg.Restart != nil, "system_reboot": s.cfg.Reboot != nil,
 		},
 		"limits": map[string]any{
 			"resource_tier":              hw.Tier,

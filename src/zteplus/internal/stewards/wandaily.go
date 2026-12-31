@@ -13,7 +13,7 @@ import (
 
 const (
 	wanDailySnapshotVersion   = 1
-	wanDailySnapshotMaxBytes  = 512
+	wanDailySnapshotMaxBytes  = 1024
 	wanDailySaveHeadroomBytes = 64 * 1024
 )
 
@@ -27,12 +27,13 @@ type WANDailySnapshot struct {
 	RxBytes uint64 `json:"rx_bytes"`
 	TxBytes uint64 `json:"tx_bytes"`
 	SavedAt string `json:"saved_at,omitempty"`
-	// WAN interface cumulative counters at save time. On restore, the delta
-	// between these and the live counters reconstructs everything the day
-	// accumulated after the snapshot was written (e.g. while a build without
-	// persistence was running, or after an ungraceful exit).
+	// WAN interface cumulative counters at save time, paired with the Linux
+	// kernel boot_id and WAN interface name so restore can distinguish a
+	// continuous same-boot counter from a rebooted or switched interface.
 	WanRxAtSave uint64 `json:"wan_rx_at_save,omitempty"`
 	WanTxAtSave uint64 `json:"wan_tx_at_save,omitempty"`
+	BootID      string `json:"boot_id,omitempty"`
+	WanIface    string `json:"wan_iface,omitempty"`
 }
 
 // DailyWAN returns the local calendar day key ("2006-01-02") and the day's WAN

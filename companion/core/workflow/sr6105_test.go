@@ -254,21 +254,36 @@ func TestLiteSSHStopCancelsWaitingStartWithoutResurrection(t *testing.T) {
 	writeFile("bin/md5sum", "#!/bin/sh\necho \"deadbeef  $1\"\n")
 	writeFile("bin/ifconfig", "#!/bin/sh\n[ \"$1\" = br0 ] && cat "+dir+"/addresses\n")
 	writeFile("bin/pgrep", "#!/bin/sh\nexit 1\n")
-	writeFile("bin/setsid", "#!/bin/sh\nexec \"$@\"\n")
-	// Slow 1s wait ticks slightly so stop.sh runs mid-wait before IP arrives.
+	writeFile("bin/setsid", "#!/bin/sh\ncase \"$*\" in\n    *--watch-lan*|*--wait-lan*)\n        _m=\""+dir+"/waiter.$$.alive\"\n        : > \"$_m\"\n        \"$@\"\n        _rc=$?\n        rm -f \"$_m\"\n        exit $_rc\n        ;;\nesac\nexec \"$@\"\n")
+	// Slow wait ticks slightly so stop.sh runs mid-wait before IP arrives.
 	realSleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skip("missing sleep")
 	}
 	writeFile("bin/sleep", "#!/bin/sh\nexec "+realSleep+" 0.08\n")
 
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(dir, "dropbear-lite-wait"))
+		_ = os.Remove(filepath.Join(dir, "dropbear-lite-watch"))
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			if matches, _ := filepath.Glob(filepath.Join(dir, "waiter.*.alive")); len(matches) == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	start := time.Now()
 	startCmd := exec.Command(sh, filepath.Join(dir, "ssh/start.sh"))
 	startCmd.Dir = dir
 	startCmd.Env = []string{"PATH=" + filepath.Join(dir, "bin")}
-	if err := startCmd.Start(); err != nil {
-		t.Fatal(err)
+	if out, err := startCmd.CombinedOutput(); err != nil {
+		t.Fatalf("start.sh failed when br0 has no IPv4: %v %s", err, out)
 	}
-	// Wait until start.sh has entered the br0 wait loop (waitfile exists, lock released).
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("lite start.sh blocked caller for %v waiting for br0 IPv4", elapsed)
+	}
+	// Wait until background --wait-lan has started (waitfile exists, lock released).
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
 		if _, err := os.Stat(filepath.Join(dir, "dropbear-lite-wait")); err == nil {
 			break
@@ -281,10 +296,13 @@ func TestLiteSSHStopCancelsWaitingStartWithoutResurrection(t *testing.T) {
 	if out, err := stopCmd.CombinedOutput(); err != nil {
 		t.Fatalf("stop.sh failed: %v %s", err, out)
 	}
-	// Now br0 receives an IP after stop.sh succeeded; cancelled start.sh must NOT launch Dropbear.
+	// Now br0 receives an IP after stop.sh succeeded; cancelled waiter must NOT launch Dropbear.
 	writeFile("addresses", " inet addr:10.10.1.50\n")
-	if err := startCmd.Wait(); err != nil {
-		t.Fatalf("start.sh exited with error after stop cancellation: %v", err)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if matches, _ := filepath.Glob(filepath.Join(dir, "waiter.*.alive")); len(matches) == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "launches")); err == nil && len(b) > 0 {
 		t.Fatalf("dropbear resurrected after stop.sh: %s", b)

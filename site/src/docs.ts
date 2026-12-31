@@ -79,7 +79,7 @@ const groups: DocGroup[] = [
       { file: 'docs/PLUGIN-BETA.md', title: '插件安装与救援', summary: '通过市场或本地包安装插件，含 USB 外置存储、配置配方恢复与一键救援' },
       { file: 'skills/zteplus-router/SKILL.md', title: 'AI 运维与 MCP 接入', summary: '3 步接入 AI 客户端，只读诊断与授权调优路由器' },
       { file: 'plugins/README.md', title: '官方插件与打包上架', summary: '9 款 MIT 官方插件、双开放公共底座（zteplus-box / zteplus-runtime）与社区市场发布指南' },
-      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
+      { file: 'docs/versions/README.md', title: '版本发行记录', summary: '查看 v2.4.4 / v2.4.3 / v2.4.2 / v2.4.1 / v2.4.0 / v2.3.9 / v2.3.8 / v2.3.7 / v2.3.6 / v2.3.5 / v2.3.3 / v2.3.2 / v2.3.1 / v2.3.0 / v2.2.0 / v2.1.0 / v2.0.5 / v2.0.4 / v2.0.3 / v2.0.2 / v2.0.1 / v2.0.0 更新亮点与升级建议' },
     ],
   },
   {
@@ -127,6 +127,7 @@ const groups: DocGroup[] = [
       { file: 'docs/design/PASSWORD-TOPOLOGY.md', title: '密码体系与防混淆', summary: '四套独立密码与三类令牌边界、防串填与找回指引' },
       { file: 'web/README.md', title: 'Web 控制台', summary: 'Preact + Vite 离线构建与体积预算规范' },
       { file: 'tools/README.md', title: '离线核验与只读巡检', summary: '零 pip 依赖 Python 校验脚本与静态 Dropbear 构建' },
+      { file: 'docs/versions/v2.4.4.md', title: 'v2.4.4 发行说明', summary: '强烈推荐更新：修复开机阻塞原厂服务约 1 分钟与 APP 重启不拨号（#71）、面板重启服务/路由器、USB 插件执行缓存自动回收、今日 WAN 流量持久化、Mesh 子路由备注同步与 ZTEPlus-Lite 0.2.4-beta' },
       { file: 'docs/versions/v2.4.3.md', title: 'v2.4.3 发行说明', summary: '按设备外网流量拆分开关、路由器面板添加到主屏幕、重映射网口原厂丝印、工具箱平滑升级停服轮询与维护锁加固及轻量版插件切换提示修复' },
       { file: 'docs/versions/v2.4.2.md', title: 'v2.4.2 发行说明', summary: '高上传中性提示与单设备忽略、系统更新合并三档并支持自选周一至周日、社区插件第三方标识与首次安装确认、BE7200 Max 运行中换 WAN 口流量跟随与工具箱未登记机型保护' },
       { file: 'docs/versions/v2.4.1.md', title: 'v2.4.1 发行说明', summary: '定时自动升级（每天/每 3 天/每周日与自定义时段）、DNS 日志拦截排行、OTA 快速切源与优先直连 GitHub、晴天 AX3000（SR6105）Lite Beta 初步支持、iOS 17 Safari 弹窗修复、盲插 WAN 统计修复与工具箱登录修复' },

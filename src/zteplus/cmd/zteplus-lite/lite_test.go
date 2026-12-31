@@ -3643,7 +3643,7 @@ func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read VERSION: %v", err)
 	}
-	if strings.TrimSpace(string(rawVer)) != "0.2.3-beta" || Version != "0.2.3-beta" {
+	if strings.TrimSpace(string(rawVer)) != "0.2.4-beta" || Version != "0.2.4-beta" {
 		t.Fatalf("version mismatch: file=%q var=%q", strings.TrimSpace(string(rawVer)), Version)
 	}
 	// Verify readable Chinese download error classification preserves raw detail.
@@ -4566,5 +4566,115 @@ func TestDecodeDNSNameBounds(t *testing.T) {
 		if _, _, err := decodeDNSName(bad, 0); err == nil {
 			t.Fatalf("accepted malformed name of %d bytes", len(bad))
 		}
+	}
+}
+
+func TestClearingAdblockURLRemovesRAMLiveFeedImmediately(t *testing.T) {
+	mr := &mockRunner{prerout: "-P PREROUTING ACCEPT\n"}
+	app, addr := newTestApp(t, mr)
+	defer app.CloseHTTP()
+	tok, _ := app.auth.NewSession()
+	hdr := map[string]string{"Cookie": sessionCookieName + "=" + tok}
+
+	// Seed an active RAM subscription feed and matching config URL.
+	livePath := filepath.Join(app.runDir, "ads-live.txt")
+	if err := os.WriteFile(livePath, []byte("ads1.example.com\nads2.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := app.getConfig()
+	cfg.AdblockEnabled = true
+	cfg.AdblockURL = "https://lists.example.com/ads.txt"
+	app.setConfig(cfg)
+	if n, src, err := app.adblock.Reload(cfg, app.dataDir, app.runDir); err != nil || n != 2 || src != "ram:ads-live.txt" {
+		t.Fatalf("initial Reload = (%d, %s, %v), want (2, ram:ads-live.txt, nil)", n, src, err)
+	}
+
+	// Clearing adblock_url via POST /api/config must delete ads-live.txt and reload immediately.
+	st, _, body := doRawHTTP(t, addr, "POST", "/api/config", `{"adblock_url":""}`, hdr)
+	if st != 200 || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("clear adblock_url = (%d, %s), want 200 ok", st, body)
+	}
+	if _, err := os.Stat(livePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ads-live.txt still exists after clearing adblock_url: %v", err)
+	}
+	rules, src, _ := app.adblock.Stats()
+	if rules != 0 || src != "none" {
+		t.Fatalf("after clearing adblock_url: rules=%d src=%q, want 0 none", rules, src)
+	}
+	if blocked, _ := app.adblock.Match("ads1.example.com"); blocked {
+		t.Fatal("stale subscription rule still blocked after unsubscribe")
+	}
+
+	// Even if adblock_url in config was already empty (e.g. one-off refresh), saving adblock_url="" also clears ads-live.txt.
+	if err := os.WriteFile(livePath, []byte("oneoff.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, src, err := app.adblock.Reload(app.getConfig(), app.dataDir, app.runDir); err != nil || n != 1 || src != "ram:ads-live.txt" {
+		t.Fatalf("one-off Reload = (%d, %s, %v)", n, src, err)
+	}
+	st, _, body = doRawHTTP(t, addr, "POST", "/api/config", `{"adblock_url":""}`, hdr)
+	if st != 200 || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("second clear adblock_url = (%d, %s)", st, body)
+	}
+	if rules, src, _ := app.adblock.Stats(); rules != 0 || src != "none" {
+		t.Fatalf("after second clear: rules=%d src=%q, want 0 none", rules, src)
+	}
+
+	// In-flight refresh started before URL clear must discard its downloaded list.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 1024)
+		_, _ = conn.Read(buf)
+		close(inFlight)
+		<-release
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\n0.0.0.0 late-ad.example.com"))
+	}()
+	cfg2 := app.getConfig()
+	cfg2.AdblockEnabled = true
+	cfg2.AdblockURL = "http://lists.example.com/ads.txt"
+	app.setConfig(cfg2)
+
+	hostPort := ln.Addr().String()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := app.adblock.refreshFromURLWith(
+			context.Background(),
+			"http://lists.example.com/ads.txt",
+			cfg2,
+			app.runDir,
+			nil,
+			func(context.Context, string) (netip.Addr, error) { return netip.MustParseAddr("93.184.216.34"), nil },
+			func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, hostPort)
+			},
+		)
+		done <- err
+	}()
+	<-inFlight
+	st, _, body = doRawHTTP(t, addr, "POST", "/api/config", `{"adblock_url":""}`, hdr)
+	if st != 200 || !strings.Contains(body, `"ok":true`) {
+		close(release)
+		t.Fatalf("clear during in-flight fetch = (%d, %s)", st, body)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight refresh returned err=%v", err)
+	}
+	if _, err := os.Stat(livePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("in-flight fetch resurrected ads-live.txt after clear: %v", err)
+	}
+	if rules, src, _ := app.adblock.Stats(); rules != 0 || src != "none" {
+		t.Fatalf("in-flight fetch resurrected rules=%d src=%q, want 0 none", rules, src)
 	}
 }

@@ -287,6 +287,7 @@ export function canSwitchToLightVariant(item: PluginItem, hasBoxInstalled: boole
 
 export function isSpaceShortageError(err?: string): boolean {
   if (!err) return false
+  if (/执行缓存|内存运行盘|tmpfs/i.test(err)) return false
   return /可用闪存空间不足|insufficient_space|\bspace\b|空间不足|闪存空间/i.test(err)
 }
 

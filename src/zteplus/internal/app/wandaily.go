@@ -3,10 +3,33 @@ package app
 import (
 	"errors"
 	"os"
+	"strings"
 	"time"
 
 	"zteplus/internal/stewards"
 )
+
+var readSystemBootID = func() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (a *App) isWANBridgeFallbackIface(iface string) bool {
+	iface = strings.TrimSpace(iface)
+	if iface == "" {
+		return false
+	}
+	br := "br0"
+	if a.store != nil {
+		if cfgBr := strings.TrimSpace(a.store.Get().Dataplane.BrIface); cfgBr != "" {
+			br = cfgBr
+		}
+	}
+	return iface == br
+}
 
 // restoreWANDaily seeds the monitor's calendar-day WAN counters from the
 // checkpoint written at the previous shutdown (plugin hot update, restart or
@@ -56,6 +79,19 @@ func (a *App) reconstructWANDay(snap stewards.WANDailySnapshot) (rx, tx uint64, 
 		return rx, tx, false
 	}
 	cur := a.mon.WAN()
+	if a.isWANBridgeFallbackIface(cur.Iface) {
+		// WAN is not ready yet and monitor fell back to br0; do not treat LAN
+		// bridge counters as WAN traffic since boot.
+		return rx, tx, false
+	}
+	curBoot := readSystemBootID()
+	differentBoot := snap.BootID != "" && curBoot != "" && snap.BootID != curBoot
+	differentIface := snap.WanIface != "" && cur.Iface != "" && snap.WanIface != cur.Iface
+	if differentBoot || differentIface {
+		// Rebooted or switched WAN interface after snapshot: current live
+		// counters started fresh in this boot/interface on the same day.
+		return rx + cur.RxBytesTotal, tx + cur.TxBytesTotal, true
+	}
 	if cur.RxBytesTotal >= snap.WanRxAtSave {
 		rx += cur.RxBytesTotal - snap.WanRxAtSave
 	} else {
@@ -95,9 +131,11 @@ func (a *App) saveWANDaily() {
 		RxBytes: rx,
 		TxBytes: tx,
 		SavedAt: a.now().UTC().Format(time.RFC3339),
+		BootID:  readSystemBootID(),
 	}
-	if wan := a.mon.WAN(); wan.RxBytesTotal > 0 || wan.TxBytesTotal > 0 {
+	if wan := a.mon.WAN(); !a.isWANBridgeFallbackIface(wan.Iface) && (wan.RxBytesTotal > 0 || wan.TxBytesTotal > 0) {
 		snap.WanRxAtSave, snap.WanTxAtSave = wan.RxBytesTotal, wan.TxBytesTotal
+		snap.WanIface = wan.Iface
 	}
 	var floor int64
 	if a.store != nil {

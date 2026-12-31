@@ -570,9 +570,9 @@ func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
 		want int64
 	}{
 		{name: "compact", tier: hwprofile.TierCompact, want: 16 << 20},
-		{name: "standard", tier: hwprofile.TierStandard, want: 32 << 20},
-		{name: "pro", tier: hwprofile.TierPro, want: 48 << 20},
-		{name: "ultra", tier: hwprofile.TierUltra, want: 48 << 20},
+		{name: "standard", tier: hwprofile.TierStandard, want: 48 << 20},
+		{name: "pro", tier: hwprofile.TierPro, want: 72 << 20},
+		{name: "ultra", tier: hwprofile.TierUltra, want: 96 << 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -832,5 +832,57 @@ collectLoop:
 	setVols(makeVol(vol3Dir, ""))
 	if _, err := a.BindUSBVolume(vol3Dir); err == nil || !strings.Contains(err.Error(), "请先解除当前 USB 扩展盘绑定") {
 		t.Fatalf("expected error switching away from detached volume with installed plugin, got %v", err)
+	}
+}
+
+func TestPreparePowerActionGuardsAndTimeline(t *testing.T) {
+	a := newTestApp(t)
+
+	if err := a.PreparePowerAction("shutdown"); err == nil {
+		t.Fatal("expected error for invalid power action")
+	}
+
+	a.updatePendingFlag.Store(true)
+	if err := a.PreparePowerAction("restart"); err == nil {
+		t.Fatal("expected error while update pending")
+	}
+	a.updatePendingFlag.Store(false)
+
+	a.updateOpMu.Lock()
+	if err := a.PreparePowerAction("reboot"); err == nil {
+		a.updateOpMu.Unlock()
+		t.Fatal("expected error while updateOpMu held")
+	}
+	a.updateOpMu.Unlock()
+
+	if a.pluginHost.restarting.Load() {
+		t.Fatal("restarting flag set after rejected power actions")
+	}
+
+	if err := a.PreparePowerAction("reboot"); err != nil {
+		t.Fatalf("PreparePowerAction(reboot): %v", err)
+	}
+	if !a.pluginHost.restarting.Load() || !a.powerStopping.Load() {
+		t.Fatal("expected restarting and powerStopping latched after PreparePowerAction")
+	}
+	if _, ok := a.TryPackageWork(); ok {
+		t.Fatal("TryPackageWork must reject new package work after PreparePowerAction")
+	}
+	if _, err := a.ApplyUpdate(t.Context(), "any-token"); err == nil {
+		t.Fatal("ApplyUpdate must be rejected after PreparePowerAction")
+	}
+	page, err := a.TimelinePage(10, "")
+	if err != nil {
+		t.Fatalf("TimelineEvents: %v", err)
+	}
+	found := false
+	for _, ev := range page.Events {
+		if ev.Kind == "system.reboot" && ev.Result == "pending" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected system.reboot pending event in timeline, got %+v", page.Events)
 	}
 }

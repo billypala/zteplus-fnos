@@ -220,16 +220,19 @@ type App struct {
 	// Lock hierarchy: usbBackupMu / snapMu -> feedMu -> pluginHost.mu -> m.mu -> modeMu -> dnsSyncMu -> leaf locks.
 	// Code holding dnsSyncMu must never acquire modeMu. Code holding modeMu
 	// must never acquire pluginHost.mu or m.mu.
-	modeMu       sync.Mutex
-	dnsSyncMu    sync.Mutex
-	pauseMu      sync.RWMutex
-	temporary    map[string]time.Time
-	accessDirty  bool // protected by modeMu; true when ZTEPLUS_PAUSED may be out of sync
-	ip6Mu        sync.Mutex
-	manualMu     sync.Mutex
-	safeMode     atomic.Bool
-	adblockErrMu sync.RWMutex
-	adblockLast  string
+	modeMu           sync.Mutex
+	dnsSyncMu        sync.Mutex
+	pauseMu          sync.RWMutex
+	temporary        map[string]time.Time
+	accessDirty      bool // protected by modeMu; true when ZTEPLUS_PAUSED may be out of sync
+	ip6Mu            sync.Mutex
+	manualMu         sync.Mutex
+	safeMode         atomic.Bool
+	powerStopping    atomic.Bool
+	powerMaintMu     sync.Mutex
+	powerMaintUnlock func()
+	adblockErrMu     sync.RWMutex
+	adblockLast      string
 
 	feeds                       [2]feed // slot 1 holds primary adblock feed
 	ads                         adStore
@@ -696,6 +699,15 @@ func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
 	} else if patched {
 		a.log.Printf("devheal: patched legacy /Plugin/ssh32/start.sh to preserve factory /dev nodes on reboot")
 	}
+	if startPatched, startErr := platform.PatchLegacyPluginStartWrapper(
+		"/Plugin/apps/zteplus/start.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); startErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/zteplus/start.sh skipped: %v", startErr)
+	} else if startPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/zteplus/start.sh to detach init.sh and avoid blocking PluginInfo/pc on boot")
+	}
 }
 
 func (a *App) recheckStockDevAfterBoot(ctx context.Context, delay time.Duration) {
@@ -945,6 +957,42 @@ func (a *App) clockStartup(ctx context.Context) clock.StartupResult {
 	return res
 }
 
+// PreparePowerAction validates that no control-plane flash update, pending
+// trial update, or companion SSH maintenance lock is active, latches
+// powerStopping and pluginHost.restarting so new flash transactions and
+// background plugin launches are rejected, and records a timeline event before
+// a service restart or full router reboot.
+func (a *App) PreparePowerAction(action string) error {
+	if action != "restart" && action != "reboot" {
+		return errors.New("不支持的系统电源操作")
+	}
+	unlockMaint, err := a.beginPackageMaintenance()
+	if err != nil {
+		return err
+	}
+	if !a.updateOpMu.TryLock() {
+		unlockMaint()
+		return errors.New("正在执行系统更新，请稍后再试")
+	}
+	if a.UpdatePending() {
+		a.updateOpMu.Unlock()
+		unlockMaint()
+		return errors.New("新版本正在试运行中，请先确认保留或回退后再重启")
+	}
+	if !a.powerStopping.CompareAndSwap(false, true) {
+		a.updateOpMu.Unlock()
+		unlockMaint()
+		return errors.New("系统正在重启中，请勿重复操作")
+	}
+	a.powerMaintMu.Lock()
+	a.powerMaintUnlock = unlockMaint
+	a.powerMaintMu.Unlock()
+	a.updateOpMu.Unlock()
+	a.pluginHost.restarting.Store(true)
+	a.recordEvent("system."+action, "pending")
+	return nil
+}
+
 // Close tears everything down in reverse order, always returning to stock.
 func (a *App) Close(ctx context.Context) error {
 	var first error
@@ -1066,6 +1114,13 @@ func (a *App) Close(ctx context.Context) error {
 		a.wanAcctMu.Unlock()
 		a.saveDeviceTraffic(true)
 		a.saveWANDaily()
+		a.powerMaintMu.Lock()
+		unlockMaint := a.powerMaintUnlock
+		a.powerMaintUnlock = nil
+		a.powerMaintMu.Unlock()
+		if unlockMaint != nil {
+			unlockMaint()
+		}
 	})
 	return first
 }
@@ -2838,6 +2893,17 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 
 	a.modeMu.Lock()
 	changes := make(map[string]config.DeviceOverride)
+	topoAliases := make(map[string]string)
+	if topo != nil {
+		for _, node := range topo.Nodes {
+			if node.MAC == "" {
+				continue
+			}
+			if name := stewards.TruncateDeviceAlias(node.StockAlias); name != "" {
+				topoAliases[node.MAC] = name
+			}
+		}
+	}
 	seen := make(map[string]bool, len(devs))
 	var res server.StockAliasSyncResult
 	res.OK = true
@@ -2847,6 +2913,9 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 		}
 		seen[d.MAC] = true
 		stockName := stewards.TruncateDeviceAlias(d.StockAlias)
+		if stockName == "" {
+			stockName = topoAliases[d.MAC]
+		}
 		if stockName == "" {
 			res.Skipped++
 			continue

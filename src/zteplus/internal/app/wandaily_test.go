@@ -258,3 +258,55 @@ func TestSaveWANDailyMergesUnrestoredCheckpointAndRespectsFlashFloor(t *testing.
 		t.Fatalf("merged save = %+v, want rx=515000 tx=212000 wan=915000/462000", got)
 	}
 }
+
+func TestRestoreWANDailyHandlesDifferentBootIDAndBridgeFallback(t *testing.T) {
+	origBoot := readSystemBootID
+	t.Cleanup(func() { readSystemBootID = origBoot })
+	readSystemBootID = func() string { return "boot-2" }
+
+	loc := time.Local
+	base := t.TempDir()
+	a := newWANDailyTestAppAt(t, base)
+	now := time.Date(2026, 12, 31, 16, 0, 0, 0, loc)
+	a.opts.Now = func() time.Time { return now }
+	proc := wanDailyProc{
+		"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+		"/proc/net/dev":   wanDailyNetDev(150_000_000, 30_000_000),
+	}
+	a.mon = stewards.NewMonitor(proc, "ppp0", func() time.Time { return now }, nil)
+	a.mon.Tick()
+
+	// Pre-reboot saved 100M (boot-1); post-reboot live counter already exceeded 100M (150M).
+	if err := stewards.WriteWANDailySnapshot(a.wanDailyPath, stewards.WANDailySnapshot{
+		Version: 1, Date: "2026-12-31", RxBytes: 100_000_000, TxBytes: 20_000_000,
+		WanRxAtSave: 100_000_000, WanTxAtSave: 20_000_000, BootID: "boot-1", WanIface: "ppp0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.restoreWANDaily()
+	_, rx, tx := a.mon.DailyWAN()
+	if rx != 250_000_000 || tx != 50_000_000 {
+		t.Fatalf("different boot restore = rx=%d tx=%d, want 250000000/50000000", rx, tx)
+	}
+
+	// Bridge fallback (br0) must not treat LAN counters as WAN delta.
+	a2 := newWANDailyTestAppAt(t, t.TempDir())
+	a2.opts.Now = func() time.Time { return now }
+	procBr := wanDailyProc{
+		"/proc/net/route": "Iface Destination Gateway Flags\n",
+		"/proc/net/dev":   "Inter-|   Receive\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n  br0: 500000000 100 0 0 0 0 0 0 400000000 100 0 0 0 0 0 0\n",
+	}
+	a2.mon = stewards.NewMonitor(procBr, "br0", func() time.Time { return now }, nil)
+	a2.mon.Tick()
+	if err := stewards.WriteWANDailySnapshot(a2.wanDailyPath, stewards.WANDailySnapshot{
+		Version: 1, Date: "2026-12-31", RxBytes: 10_000, TxBytes: 5_000,
+		WanRxAtSave: 10_000, WanTxAtSave: 5_000, BootID: "boot-1", WanIface: "ppp0",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a2.restoreWANDaily()
+	_, rx2, tx2 := a2.mon.DailyWAN()
+	if rx2 != 10_000 || tx2 != 5_000 {
+		t.Fatalf("br0 fallback restore = rx=%d tx=%d, want 10000/5000", rx2, tx2)
+	}
+}

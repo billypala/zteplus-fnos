@@ -277,9 +277,7 @@ sync_dev_nodes() (
    L=$(detect_lan_ip)
    if [ -n "$L" ]; then start_dropbear "$L"; spw "$L"; ulk
    else
-    echo "$$">"$WTF" 2>/dev/null; ulk; W=0
-    while [ "$W" -lt 60 ]; do [ "$(cat "$WTF" 2>/dev/null)" = "$$" ]||exit 0; L=$(detect_lan_ip); [ -n "$L" ]&&break; W=$((W+1)); sleep 1; done
-    lk&&{ [ "$(cat "$WTF" 2>/dev/null)" = "$$" ]&&! running&&{ [ -n "$L" ]&&{ rm -f "$WTF";start_dropbear "$L";spw "$L"; }||{ echo "defer wait-lan";setsid /bin/sh "$BASE/start.sh" --wait-lan "$$" </dev/null >>"$LOG" 2>&1 & }; };ulk; }
+    echo "$$">"$WTF" 2>/dev/null; echo "defer wait-lan"; setsid /bin/sh "$BASE/start.sh" --wait-lan "$$" </dev/null >>"$LOG" 2>&1 & ulk
    fi
   fi
  else echo "lock busy"; fi
@@ -1970,6 +1968,13 @@ func setupSSHLiteCore(
 		}
 	}
 	res.BackupDir = backup.Dir
+	if backup != nil && backup.Firmware != "" {
+		minimum := firstNonEmpty(profile.FirmwareMin, FirmwareMin)
+		if !ztecfg.FirmwareSupported(backup.Firmware, minimum) {
+			return nil, fmt.Errorf("workflow: 当前固件 %s 低于 %s 支持的最低版本 %s，请先在原厂后台升级原厂固件后再固化 SSH",
+				backup.Firmware, firstNonEmpty(profile.DisplayName, profile.ID), minimum)
+		}
+	}
 
 	write, telnetBootstrapped, activeTelnetPW, err := openWriteTransportWithTelnetPassword(ctx, req, deps, backup, emit)
 	if err != nil {

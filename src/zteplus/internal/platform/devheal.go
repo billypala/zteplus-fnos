@@ -216,6 +216,128 @@ func PatchLegacySSHDevtmpfsScript(scriptPath string, floorBytes int64, freeSpace
 	return true, nil
 }
 
+// PatchLegacyPluginStartWrapper idempotently upgrades a legacy ZTEPlus
+// PluginInfo /Plugin/apps/zteplus/start.sh that runs `exec /bin/sh "$APP_DIR/init.sh"`
+// in the foreground. Holding StartCMD open blocks the stock single-threaded
+// /bin/pc launcher (LXCPcStartProgram) for ~60s on boot, stalling wlan_config,
+// accwebdm, hostapd and pppd (and causing ppp_mgr PcStartProgram timeouts on
+// models without preloaded uu/wanchen plugins).
+//
+// It refuses symlinks, non-regular files, unrecognized/QDUU/customized scripts,
+// and writes that would breach the persistent flash floor (>= 2.5 MiB).
+func PatchLegacyPluginStartWrapper(scriptPath string, floorBytes int64, freeSpace func(string) (int64, error)) (bool, error) {
+	scriptPath = strings.TrimSpace(scriptPath)
+	if scriptPath == "" {
+		return false, nil
+	}
+	if floorBytes <= 0 {
+		floorBytes = defaultDevHealFloorBytes
+	}
+	if freeSpace == nil {
+		freeSpace = util.FreeSpace
+	}
+
+	fi, err := os.Lstat(scriptPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxLegacySSHScriptBytes {
+		return false, nil
+	}
+
+	f, err := os.Open(scriptPath)
+	if err != nil {
+		return false, err
+	}
+	rawBytes, readErr := io.ReadAll(io.LimitReader(f, maxLegacySSHScriptBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		return false, readErr
+	}
+	if int64(len(rawBytes)) > maxLegacySSHScriptBytes {
+		return false, nil
+	}
+
+	patched, ok := patchLegacyPluginStartWrapperContent(string(rawBytes))
+	if !ok {
+		return false, nil
+	}
+
+	free, err := freeSpace(filepath.Dir(scriptPath))
+	if err != nil {
+		return false, fmt.Errorf("devheal: stat flash free space: %w", err)
+	}
+	need := int64(len(patched))
+	if free < floorBytes || free-need < floorBytes {
+		return false, fmt.Errorf("devheal: insufficient flash headroom (%d B free, need %d B + %d B floor)", free, need, floorBytes)
+	}
+
+	fi2, err := os.Lstat(scriptPath)
+	if err != nil {
+		return false, err
+	}
+	if !fi2.Mode().IsRegular() {
+		return false, nil
+	}
+
+	if err := util.AtomicWriteFile(scriptPath, []byte(patched), 0o755); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func patchLegacyPluginStartWrapperContent(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, "#!/bin/sh\n") {
+		return "", false
+	}
+	if !strings.Contains(raw, "# 4B8 PluginInfo autostart wrapper for /Plugin/apps/zteplus") ||
+		!strings.Contains(raw, "APP_DIR=/Plugin/apps/zteplus") {
+		return "", false
+	}
+	if strings.Contains(raw, "setsid") || strings.Contains(raw, `init.sh" </dev/null >/dev/null 2>&1 &`) {
+		return "", false
+	}
+
+	lines := strings.Split(raw, "\n")
+	matchIdx := -1
+	matches := 0
+	for i, line := range lines {
+		switch strings.TrimSpace(line) {
+		case `exec /bin/sh "$APP_DIR/init.sh"`,
+			`exec /bin/sh "$APP_DIR/init.sh" </dev/null >/dev/null 2>&1`:
+			matches++
+			matchIdx = i
+		}
+	}
+	if matches != 1 || matchIdx < 0 {
+		return "", false
+	}
+
+	replacement := []string{
+		`BB=/lxc/lxclower/bin/busybox`,
+		`if [ -x "$BB" ] && "$BB" pgrep -f "$APP_DIR/init.sh" >/dev/null 2>&1; then`,
+		`  exit 0`,
+		`fi`,
+		`if [ -x "$BB" ] && "$BB" setsid /bin/sh -c ':' >/dev/null 2>&1; then`,
+		`  "$BB" setsid /bin/sh "$APP_DIR/init.sh" </dev/null >/dev/null 2>&1 &`,
+		`elif command -v setsid >/dev/null 2>&1; then`,
+		`  setsid /bin/sh "$APP_DIR/init.sh" </dev/null >/dev/null 2>&1 &`,
+		`else`,
+		`  /bin/sh "$APP_DIR/init.sh" </dev/null >/dev/null 2>&1 &`,
+		`fi`,
+		`exit 0`,
+	}
+
+	out := make([]string, 0, len(lines)+len(replacement)-1)
+	out = append(out, lines[:matchIdx]...)
+	out = append(out, replacement...)
+	out = append(out, lines[matchIdx+1:]...)
+	return strings.Join(out, "\n"), true
+}
+
 func patchLegacySSHDevtmpfsContent(raw string) (string, bool) {
 	if !strings.HasPrefix(raw, "#!/bin/sh\n") {
 		return "", false

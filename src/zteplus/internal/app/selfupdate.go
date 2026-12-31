@@ -3022,6 +3022,9 @@ func (a *App) previewUpdate(ctx context.Context, req server.UpdatePreviewRequest
 	cfg := a.store.Get()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdatePreview{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	release, ok := a.TryPackageWork()
 	if !ok {
 		return server.UpdatePreview{}, errPackageBusy
@@ -3426,6 +3429,9 @@ func (a *App) applyUpdate(ctx context.Context, confirm string, unattended bool) 
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	release, ok := a.TryPackageWork()
 	if !ok {
 		return server.UpdateResult{}, errPackageBusy
@@ -3911,6 +3917,9 @@ func (a *App) ConfirmUpdate(ctx context.Context) (outcomeValue server.UpdateResu
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err := a.readUpdateStateDisk()
@@ -3962,6 +3971,9 @@ func (a *App) rollbackUpdate(ctx context.Context, reason string, expected *updat
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.pluginHost.mu.Lock()
 	defer a.pluginHost.mu.Unlock()
 	if expected != nil {
@@ -4314,6 +4326,9 @@ func (a *App) DeleteUpdateBackup(ctx context.Context) (server.UpdateResult, erro
 	defer unlockMaintenance()
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return server.UpdateResult{}, errors.New("系统正在重启中，已暂停更新操作")
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err := a.readUpdateState()
@@ -5014,6 +5029,9 @@ func (a *App) autoConfirmUpdate(ctx context.Context, delay time.Duration) {
 	verified := state
 	a.updateOpMu.Lock()
 	defer a.updateOpMu.Unlock()
+	if a.powerStopping.Load() {
+		return
+	}
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
 	state, exists, err = a.readUpdateStateDisk()

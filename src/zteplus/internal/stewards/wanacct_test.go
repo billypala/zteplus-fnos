@@ -359,3 +359,38 @@ ipv6     10 tcp      6 431997 ESTABLISHED src=2606:4700::1111 dst=2408:1::2 spor
 		t.Fatalf("inbound v6 delta = %+v, want tx=300 rx=700", d)
 	}
 }
+
+func TestWANAccountingIPv6InboundIdentityChangeDoesNotSpike(t *testing.T) {
+	dir := t.TempDir()
+	acctPath := filepath.Join(dir, "acct")
+	procPath := filepath.Join(dir, "conntrack")
+	if err := os.WriteFile(acctPath, []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestConntrack(t, procPath, "")
+	known := false
+	w := NewWANAccounting(WANAccountingOptions{
+		ProcPath: procPath,
+		AcctPath: acctPath,
+		IsLANClient: func(addr netip.Addr) bool {
+			return known && addr.String() == "2408:1::2"
+		},
+	})
+	if err := w.Enable(); err != nil {
+		t.Fatal(err)
+	}
+	row := "ipv6     10 tcp      6 431997 ESTABLISHED src=2606:4700::1111 dst=2408:1::2 sport=44000 dport=443 packets=100 bytes=1000000 src=2408:1::2 dst=2606:4700::1111 sport=443 dport=44000 packets=1 bytes=100 [ASSURED] mark=0 use=1\n"
+	writeTestConntrack(t, procPath, row)
+	if _, err := w.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	// Client transitions from unknown -> known while flow counters stay unchanged: zero phantom delta.
+	known = true
+	deltas, err := w.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deltas) != 0 {
+		t.Fatalf("expected zero phantom delta on client identity flip, got %+v", deltas)
+	}
+}

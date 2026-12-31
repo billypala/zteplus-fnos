@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProcMountsHasDevtmpfs(t *testing.T) {
@@ -241,6 +243,148 @@ LOG=/var/log/ssh-boot.log
 			t.Fatal(err)
 		}
 		patched, err = PatchLegacySSHDevtmpfsScript(custom, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || patched {
+			t.Fatalf("custom script should be untouched: patched=%v err=%v", patched, err)
+		}
+	})
+}
+
+func TestPatchLegacyPluginStartWrapper(t *testing.T) {
+	legacyV1 := "#!/bin/sh\n" +
+		"# 4B8 PluginInfo autostart wrapper for /Plugin/apps/zteplus\n" +
+		"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+		"APP_DIR=/Plugin/apps/zteplus\n" +
+		"[ -d /var/log ] || mkdir -p /var/log\n" +
+		"echo \"[$(date)] zteplus-wrapper: invoked pid=$$ ppid=$PPID mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)\" >> /var/log/zteplus-boot.log\n" +
+		"exec /bin/sh \"$APP_DIR/init.sh\"\n"
+
+	legacyV2 := "#!/bin/sh\n" +
+		"# 4B8 PluginInfo autostart wrapper for /Plugin/apps/zteplus\n" +
+		"export PATH=/sbin:/bin:/usr/sbin:/usr/bin\n" +
+		"APP_DIR=/Plugin/apps/zteplus\n" +
+		"[ -d /var/log ] || mkdir -p /var/log\n" +
+		"echo \"[$(date)] zteplus-wrapper: invoked pid=$$ ppid=$PPID mnt=$(readlink /proc/self/ns/mnt 2>/dev/null)\" >> /var/log/zteplus-boot.log\n" +
+		"exec /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1\n"
+
+	alwaysEnough := func(string) (int64, error) { return 8 << 20, nil }
+
+	for name, src := range map[string]string{"v1_bare_exec": legacyV1, "v2_redirected_exec": legacyV2} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "start.sh")
+			if err := os.WriteFile(p, []byte(src), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			patched, err := PatchLegacyPluginStartWrapper(p, defaultDevHealFloorBytes, alwaysEnough)
+			if err != nil || !patched {
+				t.Fatalf("first patch = (%v, %v), want (true, nil)", patched, err)
+			}
+			gotBytes, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(gotBytes)
+			if strings.Contains(got, `exec /bin/sh "$APP_DIR/init.sh"`) {
+				t.Fatalf("legacy foreground exec still present:\n%s", got)
+			}
+			if !strings.Contains(got, "setsid /bin/sh \"$APP_DIR/init.sh\" </dev/null >/dev/null 2>&1 &") || !strings.Contains(got, "\nexit 0\n") {
+				t.Fatalf("patched wrapper missing detached launch + exit 0:\n%s", got)
+			}
+			cmd := exec.Command("/bin/sh", "-n")
+			cmd.Stdin = strings.NewReader(got)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("patched %s failed /bin/sh -n: %v\n%s", name, err, string(out))
+			}
+
+			// Verify patched wrapper exits immediately while init.sh stays running in background.
+			pidFile := filepath.Join(dir, "init.pid")
+			fakeInit := "echo $$ > " + pidFile + "\nsleep 30\n"
+			if err := os.WriteFile(filepath.Join(dir, "init.sh"), []byte(fakeInit), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			runScript := strings.NewReplacer("/Plugin/apps/zteplus", dir, "/var/log", dir).Replace(got)
+			start := time.Now()
+			runCmd := exec.Command("/bin/sh", "-c", runScript)
+			if out, err := runCmd.CombinedOutput(); err != nil || len(out) != 0 {
+				t.Fatalf("patched wrapper execution failed: out=%q err=%v", string(out), err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("patched wrapper blocked caller for %v", elapsed)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			var childPID int
+			for {
+				if raw, err := os.ReadFile(pidFile); err == nil {
+					if n, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && n > 0 {
+						childPID = n
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("detached init.sh did not start")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Cleanup(func() {
+				if p, err := os.FindProcess(childPID); err == nil {
+					_ = p.Kill()
+				}
+			})
+
+			// Second run must be an idempotent no-op (zero flash wear).
+			patched2, err := PatchLegacyPluginStartWrapper(p, defaultDevHealFloorBytes, alwaysEnough)
+			if err != nil || patched2 {
+				t.Fatalf("second patch = (%v, %v), want (false, nil)", patched2, err)
+			}
+		})
+	}
+
+	t.Run("rejects_insufficient_flash_headroom", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "start.sh")
+		if err := os.WriteFile(p, []byte(legacyV1), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lowSpace := func(string) (int64, error) { return defaultDevHealFloorBytes - 1, nil }
+		patched, err := PatchLegacyPluginStartWrapper(p, defaultDevHealFloorBytes, lowSpace)
+		if err == nil || patched {
+			t.Fatalf("expected headroom error, got patched=%v err=%v", patched, err)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != legacyV1 {
+			t.Fatal("start.sh was modified despite insufficient flash headroom")
+		}
+	})
+
+	t.Run("ignores_symlink_qduu_and_custom_script", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real.sh")
+		link := filepath.Join(dir, "start.sh")
+		if err := os.WriteFile(realFile, []byte(legacyV1), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realFile, link); err != nil {
+			t.Fatal(err)
+		}
+		patched, err := PatchLegacyPluginStartWrapper(link, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || patched {
+			t.Fatalf("symlink should be ignored: patched=%v err=%v", patched, err)
+		}
+
+		qduu := "#!/bin/sh\n# QDCfg/uuplugind autostart wrapper for /Plugin/apps/zteplus\nAPP_DIR=/Plugin/apps/zteplus\nexec /bin/sh \"$APP_DIR/init.sh\"\n"
+		qduuPath := filepath.Join(dir, "qduu.sh")
+		if err := os.WriteFile(qduuPath, []byte(qduu), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		patched, err = PatchLegacyPluginStartWrapper(qduuPath, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || patched {
+			t.Fatalf("qduu wrapper should be untouched: patched=%v err=%v", patched, err)
+		}
+
+		custom := filepath.Join(dir, "custom.sh")
+		if err := os.WriteFile(custom, []byte("#!/bin/sh\necho custom\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		patched, err = PatchLegacyPluginStartWrapper(custom, defaultDevHealFloorBytes, alwaysEnough)
 		if err != nil || patched {
 			t.Fatalf("custom script should be untouched: patched=%v err=%v", patched, err)
 		}

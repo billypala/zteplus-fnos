@@ -2711,8 +2711,11 @@ test('smart install plan, light-variant eligibility, space shortage detection, a
   )
 
   assert.equal(isSpaceShortageError('可用闪存空间不足，请先清理'), true)
+  assert.equal(isSpaceShortageError('USB 可用空间不足，已拒绝写入（当前可用 40.0 MiB，本次需约 10.0 MiB，安全底线 64.0 MiB）'), true)
   assert.equal(isSpaceShortageError('insufficient_space'), true)
   assert.equal(isSpaceShortageError('out of space'), true)
+  assert.equal(isSpaceShortageError('内存执行缓存空间不足，解压运行时入口超出预算（本次可用 12.0 MiB，缓存已用 36.0 / 48.0 MiB；请停止其他插件释放缓存）'), false)
+  assert.equal(isSpaceShortageError('内存运行盘（tmpfs）剩余空间不足（当前可用 4.0 MiB，需预留 8.0 MiB 安全余量）'), false)
   assert.equal(isSpaceShortageError('network timeout'), false)
 
   assert.deepEqual(

@@ -416,6 +416,7 @@ func TestAppMeshNodeLocalRenameAndReadOnlyStockSync(t *testing.T) {
 	}
 	a.devs = stewards.NewDeviceRegistry(arp, "", nil, time.Now)
 	a.devs.Refresh()
+	offlineStockName := "阁楼节点"
 	a.mesh = stewards.NewMeshDataObserver(func(context.Context) stewards.MeshSnapshotResult {
 		return stewards.MeshSnapshotResult{
 			Topology: &model.MeshTopology{
@@ -438,9 +439,9 @@ func TestAppMeshNodeLocalRenameAndReadOnlyStockSync(t *testing.T) {
 					},
 					{
 						ID:         "mesh-aabbcc000002",
-						Name:       "阁楼节点",
-						StockName:  "阁楼节点",
-						StockAlias: "阁楼节点",
+						Name:       offlineStockName,
+						StockName:  offlineStockName,
+						StockAlias: offlineStockName,
 						Model:      "ZXSLC SR7011",
 						MAC:        "aa:bb:cc:00:00:02",
 						Online:     false,
@@ -541,5 +542,14 @@ func TestAppMeshNodeLocalRenameAndReadOnlyStockSync(t *testing.T) {
 	saved := a.store.Get().Devices
 	if saved["aa:bb:cc:00:00:01"].Alias != "卧室子路由" || saved["aa:bb:cc:00:00:02"].Alias != "阁楼节点" {
 		t.Fatalf("synced mesh aliases mismatch: %+v", saved)
+	}
+	// 4. Second sync updates an offline Mesh node whose stock alias changed.
+	offlineStockName = "阁楼新名"
+	res2, err := a.SyncStockAliases(t.Context())
+	if err != nil {
+		t.Fatalf("second SyncStockAliases: %v", err)
+	}
+	if res2.Updated != 1 || a.store.Get().Devices["aa:bb:cc:00:00:02"].Alias != "阁楼新名" {
+		t.Fatalf("second offline mesh sync failed: res=%+v alias=%q", res2, a.store.Get().Devices["aa:bb:cc:00:00:02"].Alias)
 	}
 }

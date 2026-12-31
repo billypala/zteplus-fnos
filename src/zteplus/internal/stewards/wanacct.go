@@ -283,11 +283,11 @@ func (w *WANAccounting) seedBaselineLocked() error {
 			// them here avoids crediting historical bytes at startup.
 			continue
 		}
-		_, tx, rx, ok := w.classifyFlow(parsed)
-		if !ok || (tx == 0 && rx == 0) {
+		_, _, ok = w.classifyFlow(parsed)
+		if !ok || (parsed.origBytes == 0 && parsed.replyBytes == 0) {
 			continue
 		}
-		_, _, overflow := w.accountFlowLocked(parsed, tx, rx, w.gen, true)
+		_, _, overflow := w.accountFlowLocked(parsed, w.gen, true)
 		if overflow {
 			w.overflowed = true
 		}
@@ -323,30 +323,29 @@ type wanParsedFlow struct {
 	unreplied  bool
 }
 
-// classifyFlow maps one parsed conntrack row to the client-facing IP and the
-// per-direction bytes from that client's perspective. Outbound flows keep the
-// original direction as upload; inbound DNAT flows (public remote, public dst,
-// LAN-side reply source) are attributed to the reply-side client with
-// directions swapped, so port-forwarded upload traffic is counted. Sources
-// that are neither the original client nor a LAN client (router-local or
-// unknown) are returned unchanged for the caller's unattributed bucket.
+// classifyFlow maps one parsed conntrack row to the client-facing IP and
+// whether the client sits on the reply side (inbound DNAT/IPv6 flow). Outbound
+// flows keep the original direction as upload (swapped=false); inbound flows
+// attribute replyBytes as upload and origBytes as download (swapped=true).
+// Sources that are neither the original client nor a LAN client (router-local
+// or unknown) are returned with swapped=false for the unattributed bucket.
 // Hairpin NAT / LAN-to-LAN rows via the public address are rejected: that
 // traffic never crosses the WAN interface.
-func (w *WANAccounting) classifyFlow(p wanParsedFlow) (ip netip.Addr, tx, rx uint64, ok bool) {
+func (w *WANAccounting) classifyFlow(p wanParsedFlow) (ip netip.Addr, swapped bool, ok bool) {
 	if !p.dstOK || !isWANConntrackDst(p.dst) || p.unreplied || !p.srcOK {
-		return netip.Addr{}, 0, 0, false
+		return netip.Addr{}, false, false
 	}
 	srcLAN := w.isLANAddr(p.src)
 	replyLAN := p.replySrcOK && w.isLANAddr(p.replySrc)
 	switch {
 	case srcLAN && replyLAN:
-		return netip.Addr{}, 0, 0, false
+		return netip.Addr{}, false, false
 	case srcLAN:
-		return p.src, p.origBytes, p.replyBytes, true
+		return p.src, false, true
 	case replyLAN:
-		return p.replySrc, p.replyBytes, p.origBytes, true
+		return p.replySrc, true, true
 	default:
-		return p.src, p.origBytes, p.replyBytes, true
+		return p.src, false, true
 	}
 }
 
@@ -413,13 +412,17 @@ func (w *WANAccounting) Scan() ([]WANFlowDelta, error) {
 			// until a calibrated source exists.
 			continue
 		}
-		ip, tx, rx, ok := w.classifyFlow(parsed)
-		if !ok || (tx == 0 && rx == 0) {
+		ip, swapped, ok := w.classifyFlow(parsed)
+		if !ok || (parsed.origBytes == 0 && parsed.replyBytes == 0) {
 			continue
 		}
-		dtx, drx, overflow := w.accountFlowLocked(parsed, tx, rx, gen, baselineOnly)
+		dOrig, dReply, overflow := w.accountFlowLocked(parsed, gen, baselineOnly)
 		if overflow {
 			scanOverflow = true
+		}
+		dtx, drx := dOrig, dReply
+		if swapped {
+			dtx, drx = dReply, dOrig
 		}
 		if dtx == 0 && drx == 0 {
 			continue
@@ -462,7 +465,8 @@ type wanIPBytes struct {
 	Tx uint64
 }
 
-func (w *WANAccounting) accountFlowLocked(p wanParsedFlow, tx, rx uint64, gen uint32, baselineOnly bool) (dtx, drx uint64, overflow bool) {
+func (w *WANAccounting) accountFlowLocked(p wanParsedFlow, gen uint32, baselineOnly bool) (dOrig, dReply uint64, overflow bool) {
+	orig, reply := p.origBytes, p.replyBytes
 	if p.is4 {
 		if w.flows4 == nil {
 			w.flows4 = make(map[ctTuple4Key]wanFlowState, 256)
@@ -472,16 +476,16 @@ func (w *WANAccounting) accountFlowLocked(p wanParsedFlow, tx, rx uint64, gen ui
 			if len(w.flows4)+len(w.flows6) >= w.maxFlows {
 				return 0, 0, true
 			}
-			w.flows4[p.key4] = wanFlowState{rx: rx, tx: tx, seen: gen}
+			w.flows4[p.key4] = wanFlowState{rx: reply, tx: orig, seen: gen}
 			if baselineOnly {
 				return 0, 0, false
 			}
-			return tx, rx, false
+			return orig, reply, false
 		}
-		dtx, drx = byteGrowth(st.tx, tx), byteGrowth(st.rx, rx)
-		st.tx, st.rx, st.seen = tx, rx, gen
+		dOrig, dReply = byteGrowth(st.tx, orig), byteGrowth(st.rx, reply)
+		st.tx, st.rx, st.seen = orig, reply, gen
 		w.flows4[p.key4] = st
-		return dtx, drx, false
+		return dOrig, dReply, false
 	}
 	if w.flows6 == nil {
 		w.flows6 = make(map[ctTuple6Key]wanFlowState, 64)
@@ -491,16 +495,16 @@ func (w *WANAccounting) accountFlowLocked(p wanParsedFlow, tx, rx uint64, gen ui
 		if len(w.flows4)+len(w.flows6) >= w.maxFlows {
 			return 0, 0, true
 		}
-		w.flows6[p.key6] = wanFlowState{rx: rx, tx: tx, seen: gen}
+		w.flows6[p.key6] = wanFlowState{rx: reply, tx: orig, seen: gen}
 		if baselineOnly {
 			return 0, 0, false
 		}
-		return tx, rx, false
+		return orig, reply, false
 	}
-	dtx, drx = byteGrowth(st.tx, tx), byteGrowth(st.rx, rx)
-	st.tx, st.rx, st.seen = tx, rx, gen
+	dOrig, dReply = byteGrowth(st.tx, orig), byteGrowth(st.rx, reply)
+	st.tx, st.rx, st.seen = orig, reply, gen
 	w.flows6[p.key6] = st
-	return dtx, drx, false
+	return dOrig, dReply, false
 }
 
 func byteGrowth(prev, cur uint64) uint64 {

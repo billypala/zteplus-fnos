@@ -41,7 +41,7 @@ description: 将已有静态二进制、社区免编译 Lua 5.1 脚本或自定�
    - `requires_pkg`：`{ "id": "zteplus-box", "min_version": "2.5.0", "repo": "MiohalationM/zteplus-plugin-box", "optional": false }`（或指向 `zteplus-runtime >= 1.0.0`）。
      - `optional: false`（默认）：严格轻量版依赖；运行时缺失、版本不满足、所在 USB 卷未挂载或被隔离时拒绝启动并报告 `missing_dependency`，安装/市场接口返回结构化 **`409 Conflict` JSON**（`error: "runtime_outdated"`，附 `required_id`、`required_min_version`、`installed_version`、`required_repo` 供控制台链式升级），且运行期间阻止卸载被引用的运行时（`depended_by` / `ErrDependencyInUse`）。
      - `optional: true`：软复用；运行时存在且兼容时自动注入 `RPKG_DEP_DIR` / `RPKG_DEP_BIN`，缺失时无报错回退插件自身逻辑。
-   - `entry_mode: "xz_runtime"`：将 `<entry>.xz` 压缩包留在闪存，由宿主按 SHA-256 一次性解压到 `tmpfs` `${RPKG_RUNTIME_DIR}` 上级的 `.exec-cache/<sha256>/` 目录实现零拷贝复用（默认预算 `48 MiB`，保留 `8 MiB` 内存余量；需要求 `entry` 非空；`v2.2+` 空间预检不再重复叠加 `xzSize`）。
+   - `entry_mode: "xz_runtime"`：将 `<entry>.xz` 压缩包留在闪存，由宿主按 SHA-256 一次性解压到 `tmpfs` `${RPKG_RUNTIME_DIR}` 上级的 `.exec-cache/<sha256>/` 目录实现零拷贝复用（按硬件档位限额：`compact 16 MiB` / `standard 48 MiB` / `pro 72 MiB` / `ultra 96 MiB`，始终保留 `8 MiB` `tmpfs` 余量，压力下自动回收已停止插件缓存；需 `entry` 非空；`v2.2+` 空间预检不再重复叠加 `xzSize`）。**注意**：面向 USB 扩展存储的大体积独立核心（如解压后 `> 20 MiB`）建议保持默认 `entry_mode: "extract"` 而非 `xz_runtime`，以便在 `ext4` 等可执行分区原生直跑、零占用内存 `.exec-cache`。
 2. **硬件、能力与存储门禁（`requires`）**：
    - `requires.min_ram_mb`（`0..4096`）：低于宿主机内存时拒绝安装。
    - `requires.capabilities`（最多 16 项，小写 `a-z0-9_`）：声明硬件/系统能力要求，宿主开启能力检查时自动拦截不兼容机型。
