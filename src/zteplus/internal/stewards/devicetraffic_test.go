@@ -209,6 +209,17 @@ func TestParseStockAliasAndBytesFromLaninfoAndAccessDev(t *testing.T) {
 			<DM name="Active" val="1"/>
 			<DM name="AliasName" val="02:11:22:33:44:04"/>
 			<DM name="DevName" val="Unknown"/>
+			<DM name="BytesReceived" val="8612392799"/>
+			<DM name="ByetsSend" val="84340656622"/>
+		</Row>
+		<Row No="4">
+			<DM name="MACAddress" val="02:11:22:33:44:05"/>
+			<DM name="IPAddress" val="192.168.5.15"/>
+			<DM name="Active" val="1"/>
+			<DM name="HostName" val="nas-wired"/>
+			<DM name="BytesReceived" val="2048"/>
+			<DM name="BytesSend" val="0"/>
+			<DM name="ByetsSend" val="9876543"/>
 		</Row>
 	</Tbl>`
 
@@ -222,8 +233,11 @@ func TestParseStockAliasAndBytesFromLaninfoAndAccessDev(t *testing.T) {
 	if m := links["02:11:22:33:44:03"]; m.StockAlias != "书房温湿度计" {
 		t.Fatalf("row2 should use distinct DevName, got %q", m.StockAlias)
 	}
-	if m := links["02:11:22:33:44:04"]; m.StockAlias != "" {
-		t.Fatalf("row3 should reject MAC/placeholder alias, got %q", m.StockAlias)
+	if m := links["02:11:22:33:44:04"]; m.StockAlias != "" || m.RxBytes != 8612392799 || m.TxBytes != 84340656622 {
+		t.Fatalf("row3 should reject MAC/placeholder alias and parse stock ByetsSend typo, got %+v", m)
+	}
+	if m := links["02:11:22:33:44:05"]; m.RxBytes != 2048 || m.TxBytes != 9876543 {
+		t.Fatalf("row4 should prefer non-zero ByetsSend over zero BytesSend, got %+v", m)
 	}
 
 	// Verify AccessDev AliasName parsing and TruncateDeviceAlias rune boundary safety.

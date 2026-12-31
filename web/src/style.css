@@ -1000,6 +1000,7 @@ aside {
   border: 1px solid color-mix(in srgb, var(--amber) 40%, transparent);
 }
 .wan-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.wan-scope-note { line-height: 1.6; }
 .more-list :is(a, button) { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 14px; font-size: 15px; padding: 0 10px; border-radius: 12px; text-align: left; }
 .more-list :is(a, button):is([aria-current], :hover) { background: var(--nav-active); color: var(--nav-active-text); }
 .more-list .push { width: 16px; color: var(--muted); }

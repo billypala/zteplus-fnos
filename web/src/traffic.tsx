@@ -805,6 +805,7 @@ function WANStats() {
           <Metric label={t.dailyRatio} value={ratio} />
           <Metric label={t.activeLinks} value={connections} />
         </div>
+        <small class="muted wan-scope-note">{t.wanScopeNote}</small>
       </Card>
     )
   }
@@ -922,6 +923,7 @@ function WANStats() {
           )
         })}
       </div>
+      <small class="muted wan-scope-note">{t.wanScopeNote}</small>
     </Card>
   )
 }
@@ -1027,9 +1029,28 @@ function DeviceTrafficCard() {
   }, [report?.devices])
   const totalRx = wanMode ? wanTotals.rx : (report?.total_rx_bytes ?? 0)
   const totalTx = wanMode ? wanTotals.tx : (report?.total_tx_bytes ?? 0)
+  const wanCoverage = useMemo(() => {
+    if (!wanMode || !report?.wan_total_complete) return null
+    const wanRx = report.wan_total_rx_bytes ?? 0
+    const wanTx = report.wan_total_tx_bytes ?? 0
+    if (wanRx + wanTx <= 0) return null
+    const splitAll = wanTotals.rx + wanTotals.tx
+    // The WAN total comes from the WAN port sampler while the per-device WAN
+    // bytes come from conntrack accounting; on FFE platforms the two sources
+    // can disagree (hardware counters are sampled with estimates). Hide the
+    // coverage line when the split clearly exceeds the WAN total.
+    if (splitAll > (wanRx + wanTx) * 1.05) return null
+    const unattributed = Math.max(0, wanRx + wanTx - splitAll)
+    const coverage = Math.min(1, splitAll / (wanRx + wanTx))
+    return {
+      low: coverage < 0.85,
+      text: `外网拆分覆盖 ${percent(coverage)}，未归属 ${bytes(unattributed)}（硬件加速旁路与路由器本机流量，大流量长连接可能被少计）`,
+      title: '覆盖率 = 各设备外网拆分合计 ÷ WAN 口实际字节；未归属包含 FFE/NPU 硬件加速旁路的大流量与路由器本机流量',
+    }
+  }, [report, wanMode, wanTotals])
   const wanToggleTitle = !wb?.supported
     ? '当前内核不支持 nf_conntrack_acct，无法开启外网流量拆分'
-    : '开启后按连接逐条统计各设备外网流量（估算级，5 秒采样）；关闭即停止统计并恢复，不影响路由器设置'
+    : '开启后按连接逐条统计各设备外网流量（估算级，5 秒采样，大流量长连接可能被硬件加速少计）；关闭即停止统计并恢复，不影响路由器设置'
   const toggleWAN = async (next: boolean) => {
     if (togglingWAN) return
     setTogglingWAN(true)
@@ -1143,6 +1164,11 @@ function DeviceTrafficCard() {
         {report && (
           <small class="muted">
             {report.since_date} ~ {report.until_date} · {wanMode ? '外网合计' : '合计'}下载 {bytes(totalRx)} · 上传 {bytes(totalTx)}
+          </small>
+        )}
+        {wanCoverage && (
+          <small class={wanCoverage.low ? 'muted amber' : 'muted'} title={wanCoverage.title}>
+            {wanCoverage.text}
           </small>
         )}
       </div>

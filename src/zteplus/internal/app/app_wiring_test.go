@@ -84,6 +84,19 @@ func TestAppPlatformAndBuiltinAppletsWiring(t *testing.T) {
 	}
 	if snap, ok := hostOpts.NetworkSnapshot().(map[string]any); !ok || snap["host_vendor"] != "miwifi" {
 		t.Fatalf("NetworkSnapshot host_vendor = %#v, want miwifi", snap)
+	} else {
+		if _, ok := snap["model"].(string); !ok {
+			t.Fatalf("NetworkSnapshot missing string model: %#v", snap["model"])
+		}
+		if ports, ok := snap["ports"].([]hwprofile.EthPort); !ok || ports == nil {
+			t.Fatalf("NetworkSnapshot ports = %#v, want non-nil []hwprofile.EthPort", snap["ports"])
+		}
+		if radios, ok := snap["radios"].([]hwprofile.RadioSummary); !ok || radios == nil {
+			t.Fatalf("NetworkSnapshot radios = %#v, want non-nil []hwprofile.RadioSummary", snap["radios"])
+		}
+		if _, hasMesh := snap["mesh"]; hasMesh {
+			t.Fatalf("NetworkSnapshot unexpectedly included mesh without topology: %#v", snap["mesh"])
+		}
 	}
 
 	// ActiveUSBFreeSpace returns (0, false) cleanly without bound USB volume.

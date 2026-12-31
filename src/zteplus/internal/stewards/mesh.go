@@ -36,7 +36,7 @@ type DeviceLinkMeta struct {
 	MeshName       string // friendly sub-router name from P1905DeviceInfo when IsMeshNode
 	StockAlias     string // user-defined alias/device name from stock LaninfoDev
 	RxBytes        uint64 // client download cumulative bytes from stock LaninfoDev (BytesReceived)
-	TxBytes        uint64 // client upload cumulative bytes from stock LaninfoDev (BytesSend)
+	TxBytes        uint64 // client upload cumulative bytes from stock LaninfoDev (ByetsSend / BytesSend)
 	SignalDBm      int    // negative dBm for active Wi-Fi clients when reported
 	LinkMbps       float64
 	WiFiMode       string // optional Wi-Fi protocol/mode string when reported
@@ -253,6 +253,7 @@ func NewZTEStockMeshDataProvider() MeshDataProvider {
 		var topo *model.MeshTopology
 		meshDisabled := false
 		meshNodeNames := map[string]string{}
+		meshNodeStockAliases := map[string]string{}
 		cfgXML := readTbl("MultiAPCfg", 1500*time.Millisecond)
 		if cfgXML != "" && strings.Contains(cfgXML, "<Tbl") {
 			cfg := parseFirstRowFields(cfgXML)
@@ -262,16 +263,20 @@ func NewZTEStockMeshDataProvider() MeshDataProvider {
 			if cfg["Enable"] == "1" {
 				p1905XML := readTbl("P1905DeviceInfo", 1500*time.Millisecond)
 				if p1905XML != "" && strings.Contains(p1905XML, "<Row") {
-					topo = parseMeshTopology(cfgXML, p1905XML, lanXML, time.Now(), newMeshReachProbe(ctx))
+					p1905AliasXML := readTbl("P1905DeviceAlias", 1000*time.Millisecond)
+					topo = parseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML, time.Now(), newMeshReachProbe(ctx))
 					if topo != nil {
 						for _, n := range topo.Nodes {
 							meshNodeNames[n.MAC] = n.Name
+							if n.StockAlias != "" {
+								meshNodeStockAliases[n.MAC] = n.StockAlias
+							}
 						}
 					}
 				}
 			}
 		}
-		links := ParseLaninfoDeviceLinks(lanXML, meshNodeNames, time.Now())
+		links := ParseLaninfoDeviceLinksWithAliases(lanXML, meshNodeNames, meshNodeStockAliases, time.Now())
 		return MeshSnapshotResult{
 			Topology:     topo,
 			ClientLinks:  links,
@@ -380,17 +385,67 @@ func parseMeshUptimeSeconds(linkTimeRaw string, now time.Time) int64 {
 	return diff
 }
 
+// parseP1905DeviceAliases parses stock ZTE P1905DeviceAlias rows (written when
+// a user renames an EasyMesh sub-router in the stock UI or vendor app) into a
+// normalized MAC -> alias map, ignoring blank or placeholder entries.
+func parseP1905DeviceAliases(aliasXML string) map[string]string {
+	if aliasXML == "" || !strings.Contains(aliasXML, "<Row") {
+		return nil
+	}
+	rows := parseAllRowsFields(aliasXML)
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(rows))
+	for _, row := range rows {
+		var mac string
+		for _, key := range []string{"MacAddr", "MACAddress", "InstIdentity", "Mac"} {
+			if m := normalizeMeshMAC(row[key]); m != "" {
+				mac = m
+				break
+			}
+		}
+		if mac == "" {
+			continue
+		}
+		var alias string
+		for _, key := range []string{"Alias", "AliasName", "DevName", "Friendlyname", "Name"} {
+			if cleaned := cleanStockAlias(row[key], "", "", mac, ""); cleaned != "" {
+				alias = cleaned
+				break
+			}
+		}
+		if alias != "" {
+			out[mac] = alias
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // ParseMeshTopology parses stock ZTE MultiAPCfg, P1905DeviceInfo, and LaninfoDev
 // XML dumps into a sanitized MeshTopology with per-node online status, backhaul
 // link info, management IP, uptime, and attached client counts.
 func ParseMeshTopology(cfgXML, p1905XML, lanXML string, now time.Time) *model.MeshTopology {
-	return parseMeshTopology(cfgXML, p1905XML, lanXML, now, nil)
+	return parseMeshTopologyWithAliases(cfgXML, p1905XML, "", lanXML, now, nil)
+}
+
+// ParseMeshTopologyWithAliases parses stock ZTE EasyMesh topology tables
+// including optional P1905DeviceAlias custom node names.
+func ParseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML string, now time.Time) *model.MeshTopology {
+	return parseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML, now, nil)
 }
 
 // parseMeshTopology trusts P1905DeviceInfo.Active=1 and asks probe (when set)
 // about every other node: P1905 can stay inactive while a node is connected, and
 // LaninfoDev.Active can stay 1 after it lost power, so neither settles it alone.
 func parseMeshTopology(cfgXML, p1905XML, lanXML string, now time.Time, probe meshReachProbe) *model.MeshTopology {
+	return parseMeshTopologyWithAliases(cfgXML, p1905XML, "", lanXML, now, probe)
+}
+
+func parseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML string, now time.Time, probe meshReachProbe) *model.MeshTopology {
 	cfg := parseFirstRowFields(cfgXML)
 	if cfg["Enable"] != "1" {
 		return nil
@@ -399,8 +454,10 @@ func parseMeshTopology(cfgXML, p1905XML, lanXML string, now time.Time, probe mes
 	if len(p1905Rows) == 0 {
 		return nil
 	}
+	p1905Aliases := parseP1905DeviceAliases(p1905AliasXML)
 
 	nodesByMAC := map[string]*model.MeshNode{}
+	factoryNameByMAC := map[string]string{}
 	order := make([]string, 0, len(p1905Rows))
 
 	for _, row := range p1905Rows {
@@ -413,22 +470,30 @@ func parseMeshTopology(cfgXML, p1905XML, lanXML string, now time.Time, probe mes
 		if friendly == "" {
 			friendly = modelName
 		}
+		stockAlias := p1905Aliases[mac]
+		stockName := friendly
+		if stockAlias != "" {
+			stockName = stockAlias
+		}
 		// Skip empty/unpaired placeholder rows (e.g. Active=0 with no name/model).
-		if mac == "" || (friendly == "" && modelName == "") {
+		if mac == "" || (stockName == "" && modelName == "") {
 			continue
 		}
 		if _, exists := nodesByMAC[mac]; exists {
 			continue
 		}
 		node := &model.MeshNode{
-			ID:     "mesh-" + strings.ReplaceAll(mac, ":", ""),
-			Name:   friendly,
-			Model:  modelName,
-			MAC:    mac,
-			Online: strings.TrimSpace(row["Active"]) == "1",
-			Hops:   1,
+			ID:         "mesh-" + strings.ReplaceAll(mac, ":", ""),
+			Name:       stockName,
+			StockName:  stockName,
+			StockAlias: stockAlias,
+			Model:      modelName,
+			MAC:        mac,
+			Online:     strings.TrimSpace(row["Active"]) == "1",
+			Hops:       1,
 		}
 		nodesByMAC[mac] = node
+		factoryNameByMAC[mac] = friendly
 		order = append(order, mac)
 	}
 
@@ -448,6 +513,20 @@ func parseMeshTopology(cfgXML, p1905XML, lanXML string, now time.Time, probe mes
 		if node, isNode := nodesByMAC[mac]; isNode {
 			if ip := normalizeMeshIPv4(row["IPAddress"]); ip != "" {
 				node.IP = ip
+			}
+			if node.StockAlias == "" {
+				lanAlias := cleanStockAlias(row["AliasName"], "", "", mac, node.IP)
+				if lanAlias == "" {
+					if cand := cleanStockAlias("", row["DevName"], row["HostName"], mac, node.IP); cand != "" &&
+						!strings.EqualFold(cand, node.Model) && !strings.EqualFold(cand, factoryNameByMAC[mac]) {
+						lanAlias = cand
+					}
+				}
+				if lanAlias != "" {
+					node.StockAlias = lanAlias
+					node.StockName = lanAlias
+					node.Name = lanAlias
+				}
 			}
 			if iface := strings.TrimSpace(row["Interface"]); iface != "" {
 				node.Interface = iface
@@ -691,6 +770,20 @@ func parseUint64Field(raw string) uint64 {
 	return v
 }
 
+// parseLaninfoTxBytes extracts client upload cumulative bytes from stock ZTE
+// LaninfoDev. The stock CSP DB schema misspells the column as "ByetsSend"
+// (observed on both BE5100 V1.0.0.4B8.8000 and SR1010 V1.0.0.2B7.8000), while
+// stock Lua web handlers rename it to "BytesSend". Prefer the first positive
+// value across known spellings so a zero placeholder never shadows real bytes.
+func parseLaninfoTxBytes(row map[string]string) uint64 {
+	for _, key := range []string{"ByetsSend", "BytesSend", "BytesSent"} {
+		if v := parseUint64Field(row[key]); v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 func isPlaceholderStockName(s, mac, ip string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "*" || s == "-" {
@@ -739,6 +832,13 @@ func cleanStockAlias(aliasName, devName, hostName, mac, ip string) string {
 // physical LAN port labels, Wi-Fi band, signal/link rate, IPv6, uptime, and
 // EasyMesh sub-router attachment from stock ZTE LaninfoDev XML.
 func ParseLaninfoDeviceLinks(lanXML string, meshNodeNames map[string]string, now time.Time) map[string]DeviceLinkMeta {
+	return ParseLaninfoDeviceLinksWithAliases(lanXML, meshNodeNames, nil, now)
+}
+
+// ParseLaninfoDeviceLinksWithAliases extracts per-MAC link metadata and applies
+// explicit stock Mesh node aliases (e.g. from P1905DeviceAlias) onto matching
+// sub-router rows so both display names and SyncStockAliases stay consistent.
+func ParseLaninfoDeviceLinksWithAliases(lanXML string, meshNodeNames, meshNodeStockAliases map[string]string, now time.Time) map[string]DeviceLinkMeta {
 	if lanXML == "" || !strings.Contains(lanXML, "<Row") {
 		return nil
 	}
@@ -858,10 +958,16 @@ func ParseLaninfoDeviceLinks(lanXML string, meshNodeNames map[string]string, now
 
 		ipAddr := normalizeMeshIPv4(row["IPAddress"])
 		stockAlias := cleanStockAlias(row["AliasName"], row["DevName"], row["HostName"], mac, ipAddr)
-		// In stock ZTE LaninfoDev (confirmed against web UI devicemanager_066),
-		// BytesSend is client upload and BytesReceived is client download.
+		if isMeshNode {
+			if explicit := strings.TrimSpace(meshNodeStockAliases[mac]); explicit != "" {
+				stockAlias = explicit
+			}
+		}
+		// In stock ZTE LaninfoDev (confirmed on BE5100/SR1010 CSP DB and stock
+		// web UI devicemanager_066 "{0}（上行流量：{1} 下行流量：{2}）"),
+		// ByetsSend/BytesSend is client upload and BytesReceived is client download.
 		rxBytes := parseUint64Field(row["BytesReceived"])
-		txBytes := parseUint64Field(row["BytesSend"])
+		txBytes := parseLaninfoTxBytes(row)
 
 		meta := DeviceLinkMeta{
 			Active:         active,

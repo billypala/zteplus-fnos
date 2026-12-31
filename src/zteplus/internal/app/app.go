@@ -138,50 +138,63 @@ type Plane interface {
 
 // App is the production daemon.
 type App struct {
-	pluginIP       netip.Addr
-	events         timeline.Log
-	automation     automationState
-	opts           Options
-	plat           platform.Adapter
-	builtinBoxPath string
-	builtinApplets []string
-	usbProbe       usbProbeCacheEntry
-	usbLog         usbLogState
-	log            *log.Logger
-	store          *config.Store
-	dp             Plane
-	dns            *dnsguard.Server
-	devs           *stewards.DeviceRegistry
-	mon            *stewards.Monitor
-	links          stewards.LinkMeter
-	devTraffic     *stewards.DeviceTrafficLedger
-	devTrafficPath string
-	devTrafficMu   sync.Mutex
-	devTrafficSave time.Time
-	wanAcct        *stewards.WANAccounting
-	wanAcctMu      sync.Mutex
-	wanAcctClosed  bool
-	wanAcctCancel  context.CancelFunc
-	wanAcctDone    chan struct{}
-	wanAcctLastErr string
-	telemetry      *stewards.TelemetryStore
-	teleState      telemetryRuntimeState
-	ip6NeighRunner func(context.Context) ([]byte, error)
-	sysCmdRunner   netcap.CmdRunner
-	dualWANDNS     *stewards.DualWANDNSObserver
-	dualWANRouteMu sync.Mutex
-	dualWANRoute   stewards.DualWANDNSRoute
-	vendor         *stewards.VendorOrch
-	notify         *stewards.Center
-	sec            *stewards.SecGuard
-	wol            *stewards.WOLPro
-	ip6            *stewards.IPv6Guard
-	sidestore      *stewards.SideStoreReflector
-	mesh           *stewards.MeshObserver
-	pluginHost     pluginHost
-	stock          *stocktune.Engine
-	stockWebMu     sync.Mutex
-	stockWeb       *stockweb.Service
+	pluginIP        netip.Addr
+	events          timeline.Log
+	automation      automationState
+	opts            Options
+	plat            platform.Adapter
+	builtinBoxPath  string
+	builtinApplets  []string
+	usbProbe        usbProbeCacheEntry
+	usbLog          usbLogState
+	log             *log.Logger
+	store           *config.Store
+	dp              Plane
+	dns             *dnsguard.Server
+	devs            *stewards.DeviceRegistry
+	mon             *stewards.Monitor
+	links           stewards.LinkMeter
+	devTraffic      *stewards.DeviceTrafficLedger
+	devTrafficPath  string
+	devTrafficMu    sync.Mutex
+	devTrafficSave  time.Time
+	wanDailyPath    string
+	wanDailyMu      sync.Mutex
+	wanDailyDone    bool
+	wanAcct         *stewards.WANAccounting
+	wanAcctMu       sync.Mutex
+	wanAcctClosed   bool
+	wanAcctCancel   context.CancelFunc
+	wanAcctDone     chan struct{}
+	wanAcctLastErr  string
+	wanAcctStatMu   sync.Mutex
+	wanAcctAttrRx   uint64
+	wanAcctAttrTx   uint64
+	wanAcctUnattrRx uint64
+	wanAcctUnattrTx uint64
+	lanSetMu        sync.Mutex
+	lanSetAt        time.Time
+	lanSetIPs       map[string]struct{}
+	lanSetPrefix    netip.Prefix
+	lanSetHasPrefix bool
+	telemetry       *stewards.TelemetryStore
+	teleState       telemetryRuntimeState
+	ip6NeighRunner  func(context.Context) ([]byte, error)
+	sysCmdRunner    netcap.CmdRunner
+	dualWANDNS      *stewards.DualWANDNSObserver
+	dualWANRouteMu  sync.Mutex
+	dualWANRoute    stewards.DualWANDNSRoute
+	vendor          *stewards.VendorOrch
+	notify          *stewards.Center
+	sec             *stewards.SecGuard
+	wol             *stewards.WOLPro
+	ip6             *stewards.IPv6Guard
+	sidestore       *stewards.SideStoreReflector
+	mesh            *stewards.MeshObserver
+	pluginHost      pluginHost
+	stock           *stocktune.Engine
+	stockWebMu      sync.Mutex
+	stockWeb        *stockweb.Service
 
 	hwMu        sync.Mutex
 	hwRefreshMu sync.Mutex // prevents concurrent 2s subprocess probes without blocking hwMu readers
@@ -435,12 +448,14 @@ func New(opts Options) (*App, error) {
 	a.devTraffic = stewards.NewDeviceTrafficLedger(a.now, 30)
 	a.devTraffic.SetClockSuspect(a.telemetryClockSuspect)
 	a.devTrafficPath = filepath.Join(filepath.Dir(store.Path()), "device-traffic.json.gz")
+	a.wanDailyPath = filepath.Join(filepath.Dir(store.Path()), "wan-daily.json")
 	if err := a.devTraffic.Load(a.devTrafficPath); err != nil {
 		a.log.Printf("device traffic ledger load skipped: %v", err)
 	}
 	a.wanAcct = stewards.NewWANAccounting(stewards.WANAccountingOptions{
-		ProcPath: opts.ConntrackPath,
-		AcctPath: opts.ConntrackAcctPath,
+		ProcPath:    opts.ConntrackPath,
+		AcctPath:    opts.ConntrackAcctPath,
+		IsLANClient: a.isLANClientAddr,
 	})
 	a.telemetry = stewards.NewTelemetryStore(a.hw.Tier, a.now)
 	a.links.OnDelta = func(mac string, rxBytes, txBytes uint64, source string, at time.Time) {
@@ -844,6 +859,11 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	// Prime the first telemetry sample immediately so /status reports WAN and
 	// estimated device rates without waiting for the background ticker.
 	a.mon.Tick()
+	// 5b. Restore today's WAN counters saved by a previous process on the same
+	// day, reconstructed against the WAN interface counters (which keep
+	// running across daemon restarts), so a hot update or restart does not
+	// reset the 今日 figures.
+	a.restoreWANDaily()
 	a.publishWANEvent(a.mon.WAN())
 	a.applyDeviceTraffic(devs, true, discoveredAt)
 	if a.opts.Plane == nil {
@@ -1045,6 +1065,7 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		a.wanAcctMu.Unlock()
 		a.saveDeviceTraffic(true)
+		a.saveWANDaily()
 	})
 	return first
 }
@@ -1078,7 +1099,7 @@ func (a *App) DeviceTraffic(days int, includeDaily bool) stewards.DeviceTrafficR
 	wanRx, wanTx, wanComplete := a.windowWANTotals(days)
 	rep := a.devTraffic.ReportWithWANCoverage(days, a.Devices(), cfg.PCDN.RatioThreshold, cfg.PCDN.MinUploadMiB, includeDaily, wanRx, wanTx, wanComplete)
 	if a.wanAcct != nil {
-		st := a.wanAcct.Status()
+		st := a.wanBreakdownStatus()
 		rep.WANBreakdown = &st
 	}
 	return rep
@@ -1870,6 +1891,7 @@ func (a *App) raiseAlert(al model.Alert) {
 }
 
 func (a *App) publishTelemetry(s model.TrafficSample) {
+	a.restoreWANDaily()
 	a.publishWANEvent(a.mon.WAN())
 	a.recordTelemetrySample(s)
 	a.teleMu.Lock()
@@ -2407,7 +2429,7 @@ func (a *App) Status() model.Status {
 			SafeMode: safe,
 		},
 		WAN:     a.mon.WAN(),
-		Mesh:    a.mesh.Snapshot(),
+		Mesh:    a.meshTopology(cfg),
 		Adblock: a.adblockStatus(cfg),
 		Devices: a.devs.Summary(),
 		Plugins: a.pluginSummaryFor(cfg),
@@ -2643,6 +2665,7 @@ func (a *App) Devices() []model.Device {
 	} else {
 		a.devs.ApplyDeviceLinkMeta(devices, nil)
 	}
+	applyMeshParentAliases(devices, a.store.Get())
 	v4, v6 := a.accessStatus()
 	a.pauseMu.RLock()
 	defer a.pauseMu.RUnlock()
@@ -2806,19 +2829,23 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 	}
 	devs := a.devs.Refresh()
 	var links map[string]stewards.DeviceLinkMeta
+	var topo *model.MeshTopology
 	if a.mesh != nil {
 		links = a.mesh.ForceClientLinks()
+		topo = a.mesh.Snapshot()
 	}
 	a.devs.ApplyDeviceLinkMeta(devs, links)
 
 	a.modeMu.Lock()
 	changes := make(map[string]config.DeviceOverride)
+	seen := make(map[string]bool, len(devs))
 	var res server.StockAliasSyncResult
 	res.OK = true
 	for _, d := range devs {
 		if d.Internal || d.MAC == "" {
 			continue
 		}
+		seen[d.MAC] = true
 		stockName := stewards.TruncateDeviceAlias(d.StockAlias)
 		if stockName == "" {
 			res.Skipped++
@@ -2840,6 +2867,35 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 		}
 		changes[d.MAC] = ov
 		res.Updated++
+	}
+	if topo != nil {
+		savedDevs := a.store.Get().Devices
+		for _, node := range topo.Nodes {
+			if node.MAC == "" || seen[node.MAC] {
+				continue
+			}
+			seen[node.MAC] = true
+			stockName := stewards.TruncateDeviceAlias(node.StockAlias)
+			if stockName == "" {
+				res.Skipped++
+				continue
+			}
+			ov := savedDevs[node.MAC]
+			if ov.Role == "" {
+				ov.Role = model.RoleSmart
+			}
+			if ov.Alias == stockName {
+				res.Unchanged++
+				continue
+			}
+			ov.Alias = stockName
+			if err := stewards.ValidateDevicePatch(ov); err != nil {
+				res.Skipped++
+				continue
+			}
+			changes[node.MAC] = ov
+			res.Updated++
+		}
 	}
 	if len(changes) > 0 {
 		if err := a.store.Update(func(c *config.Config) error {
@@ -2873,8 +2929,9 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 	}
 	// Best-effort push-back to stock :80 runs AFTER releasing a.modeMu so slow
 	// local HTTP I/O never stalls device/DNS locks and never rolls back the
-	// local alias save on failure.
-	if patch.SyncStock && patch.Alias != nil {
+	// local alias save on failure. Mesh sub-router names stay read-only against
+	// stock firmware (local override + read-only stock sync only).
+	if patch.SyncStock && patch.Alias != nil && !dev.IsMeshNode && !a.isMeshNodeMAC(norm) {
 		alias := strings.TrimSpace(*patch.Alias)
 		if alias != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -2893,6 +2950,97 @@ func (a *App) UpdateDevice(mac string, patch server.DevicePatch) (model.Device, 
 		}
 	}
 	return dev, nil
+}
+
+func (a *App) meshTopology(cfg config.Config) *model.MeshTopology {
+	if a.mesh == nil {
+		return nil
+	}
+	topo := a.mesh.Snapshot()
+	if topo == nil || len(topo.Nodes) == 0 {
+		return topo
+	}
+	nodes := make([]model.MeshNode, len(topo.Nodes))
+	copy(nodes, topo.Nodes)
+	effName := make(map[string]string, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		if n.StockName == "" {
+			n.StockName = n.Name
+		}
+		if ov, ok := cfg.Devices[n.MAC]; ok && strings.TrimSpace(ov.Alias) != "" {
+			n.Alias = strings.TrimSpace(ov.Alias)
+			n.Name = n.Alias
+		} else {
+			n.Alias = ""
+			n.Name = n.StockName
+			if n.Name == "" {
+				n.Name = n.Model
+			}
+			if n.Name == "" {
+				n.Name = n.MAC
+			}
+		}
+		if n.MAC != "" {
+			effName[n.MAC] = n.Name
+		}
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.ParentMAC != "" {
+			if pname, ok := effName[n.ParentMAC]; ok && pname != "" {
+				n.ParentName = pname
+			}
+		}
+	}
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].Online != nodes[j].Online {
+			return nodes[i].Online
+		}
+		if nodes[i].ClientCount != nodes[j].ClientCount {
+			return nodes[i].ClientCount > nodes[j].ClientCount
+		}
+		if nodes[i].Name != nodes[j].Name {
+			return nodes[i].Name < nodes[j].Name
+		}
+		return nodes[i].MAC < nodes[j].MAC
+	})
+	cp := *topo
+	cp.Nodes = nodes
+	return &cp
+}
+
+func (a *App) isMeshNodeMAC(mac string) bool {
+	if a.mesh == nil || mac == "" {
+		return false
+	}
+	topo := a.mesh.Snapshot()
+	if topo == nil {
+		return false
+	}
+	for _, n := range topo.Nodes {
+		if n.MAC == mac {
+			return true
+		}
+	}
+	return false
+}
+
+func applyMeshParentAliases(devices []model.Device, cfg config.Config) {
+	if len(devices) == 0 || len(cfg.Devices) == 0 {
+		return
+	}
+	for i := range devices {
+		pmac := devices[i].MeshParentMAC
+		if pmac == "" {
+			continue
+		}
+		if ov, ok := cfg.Devices[pmac]; ok {
+			if alias := strings.TrimSpace(ov.Alias); alias != "" {
+				devices[i].MeshParent = alias
+			}
+		}
+	}
 }
 
 func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.Device, string, error) {
@@ -3391,7 +3539,7 @@ func (a *App) HAState() stewards.HAState {
 		SafeMode:  a.safeMode.Load(),
 		Core:      model.CoreStatus{Running: false, State: "disabled"},
 		WAN:       a.mon.WAN(),
-		Mesh:      a.mesh.Snapshot(),
+		Mesh:      a.meshTopology(cfg),
 	}
 	for _, d := range devs {
 		if d.Online {

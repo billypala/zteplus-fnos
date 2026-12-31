@@ -28,6 +28,11 @@ type WANAccountingOptions struct {
 	ProcPath string // default /proc/net/nf_conntrack
 	AcctPath string // default /proc/sys/net/netfilter/nf_conntrack_acct
 	MaxFlows int    // default 16384
+	// IsLANClient reports whether an address belongs to a LAN client. When
+	// nil, a private/ULA address heuristic is used instead. With it, inbound
+	// DNAT flows (remote -> public dst, LAN-side reply source) are attributed
+	// to the reply-side client, including IPv6 clients with global addresses.
+	IsLANClient func(netip.Addr) bool
 }
 
 // WANFlowDelta is one source IP's newly accounted WAN bytes since the last
@@ -39,12 +44,20 @@ type WANFlowDelta struct {
 	TxBytes uint64
 }
 
-// WANBreakdownStatus is the public state of the optional WAN/LAN split.
+// WANBreakdownStatus is the public state of the optional WAN/LAN split. The
+// attributed/unattributed byte fields are diagnostics from the most recent
+// 5 s scan: the part credited to devices and the part from router-local or
+// unknown sources.
 type WANBreakdownStatus struct {
 	Enabled     bool   `json:"enabled"`
 	Supported   bool   `json:"supported"`
 	Source      string `json:"source,omitempty"`
 	ActiveFlows int    `json:"active_flows,omitempty"`
+
+	AttributedRxBytes   uint64 `json:"attributed_rx_bytes,omitempty"`
+	AttributedTxBytes   uint64 `json:"attributed_tx_bytes,omitempty"`
+	UnattributedRxBytes uint64 `json:"unattributed_rx_bytes,omitempty"`
+	UnattributedTxBytes uint64 `json:"unattributed_tx_bytes,omitempty"`
 }
 
 type wanFlowState struct {
@@ -74,6 +87,8 @@ type WANAccounting struct {
 	active     int
 	lastErr    string
 	lastScanAt time.Time
+
+	isLANClient func(netip.Addr) bool
 }
 
 // NewWANAccounting creates an idle accountant. Call Probe or Enable before use.
@@ -92,6 +107,7 @@ func NewWANAccounting(opts WANAccountingOptions) *WANAccounting {
 	if w.maxFlows <= 0 {
 		w.maxFlows = defaultWANFlowLimit
 	}
+	w.isLANClient = opts.IsLANClient
 	return w
 }
 
@@ -262,13 +278,16 @@ func (w *WANAccounting) seedBaselineLocked() error {
 			continue
 		}
 		parsed, ok := parseWANConntrackLine(line)
-		if !ok || !parsed.isWAN {
+		if !ok || parsed.closing {
+			// Closing rows hold stale baselines from before Enable; skipping
+			// them here avoids crediting historical bytes at startup.
 			continue
 		}
-		if parsed.txBytes == 0 && parsed.rxBytes == 0 {
+		_, tx, rx, ok := w.classifyFlow(parsed)
+		if !ok || (tx == 0 && rx == 0) {
 			continue
 		}
-		_, _, overflow := w.accountFlowLocked(parsed, w.gen, true)
+		_, _, overflow := w.accountFlowLocked(parsed, tx, rx, w.gen, true)
 		if overflow {
 			w.overflowed = true
 		}
@@ -289,18 +308,61 @@ func (w *WANAccounting) resetLocked() {
 }
 
 type wanParsedFlow struct {
-	src     netip.Addr
-	key4    ctTuple4Key
-	key6    ctTuple6Key
-	is4     bool
-	txBytes uint64 // original direction (client upload)
-	rxBytes uint64 // reply direction (client download)
-	isWAN   bool
+	src        netip.Addr
+	replySrc   netip.Addr
+	dst        netip.Addr
+	srcOK      bool
+	replySrcOK bool
+	dstOK      bool
+	key4       ctTuple4Key
+	key6       ctTuple6Key
+	is4        bool
+	origBytes  uint64 // original direction bytes
+	replyBytes uint64 // reply direction bytes
+	closing    bool   // TIME_WAIT/CLOSE/timeout=0 row carrying final counters
+	unreplied  bool
+}
+
+// classifyFlow maps one parsed conntrack row to the client-facing IP and the
+// per-direction bytes from that client's perspective. Outbound flows keep the
+// original direction as upload; inbound DNAT flows (public remote, public dst,
+// LAN-side reply source) are attributed to the reply-side client with
+// directions swapped, so port-forwarded upload traffic is counted. Sources
+// that are neither the original client nor a LAN client (router-local or
+// unknown) are returned unchanged for the caller's unattributed bucket.
+// Hairpin NAT / LAN-to-LAN rows via the public address are rejected: that
+// traffic never crosses the WAN interface.
+func (w *WANAccounting) classifyFlow(p wanParsedFlow) (ip netip.Addr, tx, rx uint64, ok bool) {
+	if !p.dstOK || !isWANConntrackDst(p.dst) || p.unreplied || !p.srcOK {
+		return netip.Addr{}, 0, 0, false
+	}
+	srcLAN := w.isLANAddr(p.src)
+	replyLAN := p.replySrcOK && w.isLANAddr(p.replySrc)
+	switch {
+	case srcLAN && replyLAN:
+		return netip.Addr{}, 0, 0, false
+	case srcLAN:
+		return p.src, p.origBytes, p.replyBytes, true
+	case replyLAN:
+		return p.replySrc, p.replyBytes, p.origBytes, true
+	default:
+		return p.src, p.origBytes, p.replyBytes, true
+	}
+}
+
+func (w *WANAccounting) isLANAddr(addr netip.Addr) bool {
+	if w.isLANClient != nil {
+		return w.isLANClient(addr)
+	}
+	// Without device knowledge, treat private/ULA sources as LAN-side.
+	return !isWANConntrackDst(addr)
 }
 
 // Scan reads the conntrack table once, updates per-flow byte deltas and
-// returns the WAN-only bytes newly accounted for each source IP since the
-// previous scan. Stale flows are pruned after every scan.
+// returns the WAN-only bytes newly accounted for each client IP since the
+// previous scan. Stale flows are pruned after every scan. Closing rows
+// (TIME_WAIT/CLOSE/timeout=0) are skipped: on FFE/NPU platforms their
+// teardown-synced counters are inflated relative to the WAN port.
 func (w *WANAccounting) Scan() ([]WANFlowDelta, error) {
 	if w == nil {
 		return nil, nil
@@ -343,23 +405,29 @@ func (w *WANAccounting) Scan() ([]WANFlowDelta, error) {
 			continue
 		}
 		parsed, ok := parseWANConntrackLine(line)
-		if !ok || !parsed.isWAN {
+		if !ok || parsed.closing {
+			// Closing rows (TIME_WAIT/CLOSE/timeout=0) are skipped, matching
+			// the pre-acct scanner. On FFE/NPU platforms the teardown sync
+			// writes inflated counters (real-device measurement: credited
+			// bytes 3-4x the WAN port traffic), so they must not be credited
+			// until a calibrated source exists.
 			continue
 		}
-		if parsed.txBytes == 0 && parsed.rxBytes == 0 {
+		ip, tx, rx, ok := w.classifyFlow(parsed)
+		if !ok || (tx == 0 && rx == 0) {
 			continue
 		}
-		dtx, drx, overflow := w.accountFlowLocked(parsed, gen, baselineOnly)
+		dtx, drx, overflow := w.accountFlowLocked(parsed, tx, rx, gen, baselineOnly)
 		if overflow {
 			scanOverflow = true
 		}
 		if dtx == 0 && drx == 0 {
 			continue
 		}
-		agg := deltas[parsed.src]
+		agg := deltas[ip]
 		agg.Rx += drx
 		agg.Tx += dtx
-		deltas[parsed.src] = agg
+		deltas[ip] = agg
 	}
 	if err := sc.Err(); err != nil {
 		w.lastErr = err.Error()
@@ -394,48 +462,44 @@ type wanIPBytes struct {
 	Tx uint64
 }
 
-func (w *WANAccounting) accountFlowLocked(parsed wanParsedFlow, gen uint32, baselineOnly bool) (dtx, drx uint64, overflow bool) {
-	if parsed.is4 {
+func (w *WANAccounting) accountFlowLocked(p wanParsedFlow, tx, rx uint64, gen uint32, baselineOnly bool) (dtx, drx uint64, overflow bool) {
+	if p.is4 {
 		if w.flows4 == nil {
 			w.flows4 = make(map[ctTuple4Key]wanFlowState, 256)
 		}
-		st, ok := w.flows4[parsed.key4]
+		st, ok := w.flows4[p.key4]
 		if !ok {
 			if len(w.flows4)+len(w.flows6) >= w.maxFlows {
 				return 0, 0, true
 			}
-			w.flows4[parsed.key4] = wanFlowState{rx: parsed.rxBytes, tx: parsed.txBytes, seen: gen}
+			w.flows4[p.key4] = wanFlowState{rx: rx, tx: tx, seen: gen}
 			if baselineOnly {
 				return 0, 0, false
 			}
-			return parsed.txBytes, parsed.rxBytes, false
+			return tx, rx, false
 		}
-		dtx, drx = byteGrowth(st.tx, parsed.txBytes), byteGrowth(st.rx, parsed.rxBytes)
-		st.tx = parsed.txBytes
-		st.rx = parsed.rxBytes
-		st.seen = gen
-		w.flows4[parsed.key4] = st
+		dtx, drx = byteGrowth(st.tx, tx), byteGrowth(st.rx, rx)
+		st.tx, st.rx, st.seen = tx, rx, gen
+		w.flows4[p.key4] = st
 		return dtx, drx, false
 	}
 	if w.flows6 == nil {
 		w.flows6 = make(map[ctTuple6Key]wanFlowState, 64)
 	}
-	st, ok := w.flows6[parsed.key6]
+	st, ok := w.flows6[p.key6]
 	if !ok {
 		if len(w.flows4)+len(w.flows6) >= w.maxFlows {
 			return 0, 0, true
 		}
-		w.flows6[parsed.key6] = wanFlowState{rx: parsed.rxBytes, tx: parsed.txBytes, seen: gen}
+		w.flows6[p.key6] = wanFlowState{rx: rx, tx: tx, seen: gen}
 		if baselineOnly {
 			return 0, 0, false
 		}
-		return parsed.txBytes, parsed.rxBytes, false
+		return tx, rx, false
 	}
-	dtx, drx = byteGrowth(st.tx, parsed.txBytes), byteGrowth(st.rx, parsed.rxBytes)
-	st.tx = parsed.txBytes
-	st.rx = parsed.rxBytes
-	st.seen = gen
-	w.flows6[parsed.key6] = st
+	dtx, drx = byteGrowth(st.tx, tx), byteGrowth(st.rx, rx)
+	st.tx, st.rx, st.seen = tx, rx, gen
+	w.flows6[p.key6] = st
 	return dtx, drx, false
 }
 
@@ -447,9 +511,9 @@ func byteGrowth(prev, cur uint64) uint64 {
 }
 
 // parseWANConntrackLine parses one /proc/net/nf_conntrack row with acct
-// enabled. It mirrors the existing scanner's header/WAN rules and additionally
-// extracts the per-direction bytes= counters (original = upload, reply =
-// download).
+// enabled. It mirrors the existing scanner's header rules and additionally
+// extracts the per-direction bytes= counters (original vs reply) plus the
+// closing flag; WAN/LAN classification happens in classifyFlow.
 func parseWANConntrackLine(line []byte) (wanParsedFlow, bool) {
 	var hdr [6][]byte
 	hdrLen := 0
@@ -551,20 +615,16 @@ func parseWANConntrackLine(line []byte) (wanParsedFlow, bool) {
 		proto = parseConntrackProto(hdr[hdrLen-1])
 	}
 
-	// Same exclusions as scanConntrackStats: expiring/teardown rows repeat in
-	// seq_file traversal and must not be counted.
-	if bytes.Equal(timeoutRaw, []byte("0")) ||
+	// Closing rows (TIME_WAIT/CLOSE/timeout=0) carry the connection's final
+	// counters and are flagged so the scan can skip them entirely (their
+	// teardown-synced values are inflated on FFE/NPU platforms).
+	closing := bytes.Equal(timeoutRaw, []byte("0")) ||
 		bytes.Equal(stateRaw, []byte("CLOSE")) ||
-		bytes.Equal(stateRaw, []byte("TIME_WAIT")) {
-		return wanParsedFlow{}, false
-	}
+		bytes.Equal(stateRaw, []byte("TIME_WAIT"))
 
 	srcAddr, srcOK := parseAddrBytes(srcRaw)
 	dstAddr, dstOK := parseAddrBytes(dstRaw)
 	replySrcAddr, replySrcOK := parseAddrBytes(replySrcRaw)
-	// Same WAN classification as EstimateDevices: replied flow whose original
-	// destination (and reply source when present) is a global unicast address.
-	isWAN := srcOK && !unreplied && dstOK && isWANConntrackDst(dstAddr) && (!replySrcOK || isWANConntrackDst(replySrcAddr))
 	if !srcOK {
 		return wanParsedFlow{}, false
 	}
@@ -575,10 +635,16 @@ func parseWANConntrackLine(line []byte) (wanParsedFlow, bool) {
 		dp = uint16(icmpType)<<8 | uint16(icmpCode)
 	}
 	out := wanParsedFlow{
-		src:     srcAddr,
-		txBytes: origBytes,
-		rxBytes: replyBytes,
-		isWAN:   isWAN,
+		src:        srcAddr,
+		replySrc:   replySrcAddr,
+		dst:        dstAddr,
+		srcOK:      srcOK,
+		replySrcOK: replySrcOK,
+		dstOK:      dstOK,
+		origBytes:  origBytes,
+		replyBytes: replyBytes,
+		closing:    closing,
+		unreplied:  unreplied,
 	}
 	if srcAddr.Is4() && (!dstOK || dstAddr.Is4()) {
 		out.is4 = true

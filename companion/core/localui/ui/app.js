@@ -2797,7 +2797,7 @@
     }
     var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches);
     var upgLabel = incomplete ? "读取不完整" : totalSwitches === 0
-      ? (sshAuthed ? "未读取" : "待检测")
+      ? (sshAuthed ? "未读取" : "需 SSH 检测")
       : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));
     var upgCls = incomplete ? "warn" : totalSwitches === 0 ? "muted-v" : (openSwitches === 0 ? "ok" : "warn");
 
@@ -2809,7 +2809,7 @@
     var sshUpgPill = $("ssh-upgrade-pill");
     if (sshUpgPill) {
       sshUpgPill.textContent = incomplete ? "读取不完整" : totalSwitches === 0
-        ? "待检测"
+        ? (sshAuthed ? "未读取" : "需 SSH 检测")
         : (openSwitches === 0 ? "当前已关闭" : ("开启 " + openSwitches + " 项"));
       sshUpgPill.className = "tag " + (upgCls === "ok" ? "ok" : (upgCls === "warn" ? "warn" : "neutral"));
     }
@@ -2826,6 +2826,9 @@
       } else if (totalSwitches > 0) {
         upgDesc.textContent = "当前仍有 " + openSwitches + " 项原厂自动升级开关处于开启状态，建议立即关闭，避免固件静默更新覆盖 SSH 或插件。";
         upgBtn.textContent = "立即关闭原厂自动升级";
+      } else if (!sshAuthed) {
+        upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件（需先登录 SSH 才能检测当前状态）。";
+        upgBtn.textContent = "关闭原厂自动升级";
       } else {
         upgDesc.textContent = "关闭原厂 4 项后台静默升级开关，避免固件自动更新覆盖 SSH 或插件。";
         upgBtn.textContent = "关闭原厂自动升级";
@@ -3551,7 +3554,7 @@
       var titleMap = {
         "quick-full": "一键安装 ZTEPlus",
         "install": "安装 ZTEPlus",
-        "upgrade-router": "平滑升级路由器端",
+        "upgrade-router": "更新路由器端",
         "quick-ssh": "仅开启 SSH",
         "ssh": "固化 / 修复 SSH",
         "telnet-on": "开启 Telnet",
@@ -3562,7 +3565,7 @@
       var summaryMap = {
         "quick-full": "将自动备份原厂配置、开启公钥 SSH 并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "install": "将自动备份原厂配置并安装 ZTEPlus 控制台。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
-        "upgrade-router": "将自动备份并平滑升级路由器端 ZTEPlus，保留原有密码和规则。\n期间路由器会重启一次，断网约 1–2 分钟。",
+        "upgrade-router": "将自动备份并更新路由器端 ZTEPlus，保留原有密码和规则。\n期间路由器会重启一次，断网约 1–2 分钟。",
         "quick-ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "ssh": "将自动备份原厂配置并开启局域网公钥 SSH，完成后关闭临时 Telnet。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
         "telnet-on": "将自动备份原厂配置并开启临时 Telnet（23 端口）。\n期间路由器会重启一次，断网约 1–2 分钟，宽带和 Wi-Fi 会保留。",
@@ -3716,8 +3719,8 @@
           return installWithConfirm(
             kind,
             builtUpgrade.payload,
-            "平滑升级路由器端：已取消",
-            "开始从已验签的在线清单平滑升级路由器端…"
+            "更新路由器端：已取消",
+            "开始从已验签的在线清单更新路由器端…"
           );
         }
         case "quick-ssh":
@@ -4999,8 +5002,7 @@
     var isIOS = isIOSPlatform();
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
-    var selfLabel = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
-    if (selfBtn) { selfBtn.textContent = selfLabel; }
+    if (selfBtn) { selfBtn.textContent = isAndroid ? "更新工具箱 APK" : "更新工具箱"; }
 
     var lastTimeNote = state.lastUpdateCheckAt
       ? (" 上次成功检查：" + formatTimestamp(state.lastUpdateCheckAt) + "。")
@@ -5045,7 +5047,7 @@
         lines.push("工具箱当前 " + curTool + " 已是最新");
       }
       if (info.router_update_available) {
-        lines.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter);
+        lines.push("路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）");
       } else if (info.current_router_version) {
         lines.push("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新");
       }
@@ -5060,8 +5062,19 @@
       text.textContent = "当前工具箱 " + curTool + routerNote + " 已是最新版本（" + cloudNote + "，已通过签名校验）。" + lastTimeNote;
     }
 
-    if (selfBtn) { selfBtn.hidden = !canSelfUpdate; }
-    if (upgBtn) { upgBtn.hidden = !(info.router_update_available && state.connected && effCaps.can_install); }
+    var canUpgradeRouterAbout = !!(info.router_update_available && state.connected && effCaps.can_install);
+    if (selfBtn) {
+      selfBtn.textContent = canUpgradeRouterAbout
+        ? (isAndroid ? "先更新工具箱 APK" : "先更新工具箱")
+        : (isAndroid ? "更新工具箱 APK" : "更新工具箱");
+      selfBtn.className = "primary small";
+      selfBtn.hidden = !canSelfUpdate;
+    }
+    if (upgBtn) {
+      upgBtn.textContent = "更新路由器端";
+      upgBtn.className = canSelfUpdate ? "ghost small" : "primary small";
+      upgBtn.hidden = !canUpgradeRouterAbout;
+    }
   }
 
   function renderUpdateInfo(info, checkErr) {
@@ -5085,41 +5098,56 @@
     var effCaps = resolveEffectiveCapabilities(state.lastInspect);
     var routerName = isLiteProduct(effCaps) ? "ZTEPlus-Lite" : "ZTEPlus";
     var canSelfUpdate = !!(info.tool_update_available && info.self_update_supported && !isIOS && (!isAndroid || state.capabilities.can_install_apk));
+    var canUpgradeRouter = !!(info.router_update_available && effCaps.can_install);
 
     if (pill) {
       pill.textContent = "发现 " + bannerVer;
       pill.hidden = false;
     }
     if (banner) {
-      var parts = [];
-      if (info.router_update_available) {
-        parts.push("路由器端 " + routerName + " 可平滑升级至 " + latestRouter + "（保留密码、规则与配置）");
-      } else if (info.current_router_version) {
-        parts.push("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新");
-      }
-      if (info.tool_update_available) {
-        if (canSelfUpdate) {
-          parts.push(isAndroid
-            ? ("工具箱已有新版 " + latest + "（支持 App 内验签下载并唤起系统覆盖安装，保留全部冷备与密钥）")
-            : ("工具箱已有新版 " + latest + "（支持通过官方数字签名校验后原地更新并重启）"));
-        } else if (isIOS) {
-          parts.push("工具箱客户端已有新版 " + latest + "（请前往发行版页面下载新版 IPA 覆盖安装）");
+      var routerLatestPrefix = (!info.router_update_available && info.current_router_version)
+        ? ("路由器端 " + routerName + " v" + info.current_router_version.replace(/^v/i, "") + " 已是最新；")
+        : "";
+      var detailText = "";
+      if (canSelfUpdate && canUpgradeRouter) {
+        detailText = isAndroid
+          ? ("建议先更新工具箱 APK（保留冷备与密钥），再更新路由器端 " + routerName + " " + latestRouter + "（保留全部配置）；已通过签名校验。")
+          : ("建议先更新工具箱（自动重启），再更新路由器端 " + routerName + " " + latestRouter + "（保留全部配置）；已通过签名校验。");
+      } else if (canUpgradeRouter) {
+        if (info.tool_update_available) {
+          detailText = isIOS
+            ? ("工具箱已有新版 " + latest + "（请前往发行版下载新版 IPA 覆盖安装）；路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）。")
+            : ("工具箱已有新版 " + latest + "；路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留全部配置）。");
         } else {
-          parts.push("工具箱客户端已有新版 " + latest);
+          detailText = "路由器端 " + routerName + " 可更新至 " + latestRouter + "（保留密码、规则与配置，已通过签名校验）。";
         }
+      } else if (canSelfUpdate) {
+        detailText = routerLatestPrefix + (isAndroid
+          ? ("工具箱可更新至 " + latest + "（App 内验签下载并覆盖安装，保留全部冷备与密钥）。")
+          : ("工具箱可更新至 " + latest + "（原地更新并自动重启，保留全部备份与密钥）。"));
+      } else if (info.tool_update_available) {
+        detailText = routerLatestPrefix + (isIOS
+          ? ("工具箱已有新版 " + latest + "，请前往发行版页面下载新版 IPA 覆盖安装。")
+          : ("工具箱已有新版 " + latest + "，请前往发行版页面下载更新。"));
+      } else {
+        detailText = "路由器端 " + routerName + " 已有新版 " + latestRouter + "。";
       }
-      if (info.used_mirror) {
-        parts.push("已通过签名校验");
-      }
-      $("update-banner-title").textContent = "发现可更新版本 " + bannerVer;
-      $("update-banner-detail").textContent = parts.join("；");
+      $("update-banner-title").textContent = "发现新版本 " + bannerVer;
+      $("update-banner-detail").textContent = detailText;
       var selfBtn = $("btn-self-update-tool");
       if (selfBtn) {
-        selfBtn.textContent = isAndroid ? "一键下载并更新 APK" : "一键更新工具箱";
+        selfBtn.textContent = canUpgradeRouter
+          ? (isAndroid ? "先更新工具箱 APK" : "先更新工具箱")
+          : (isAndroid ? "更新工具箱 APK" : "更新工具箱");
+        selfBtn.className = "primary small";
         selfBtn.hidden = !canSelfUpdate;
       }
       var upgBtn = $("btn-upgrade-router");
-      if (upgBtn) { upgBtn.hidden = !(info.router_update_available && effCaps.can_install); }
+      if (upgBtn) {
+        upgBtn.textContent = "更新路由器端";
+        upgBtn.className = canSelfUpdate ? "ghost small" : "primary small";
+        upgBtn.hidden = !canUpgradeRouter;
+      }
       var relLink = $("btn-release-page");
       if (relLink) {
         if (info.release_page_url) {

@@ -229,11 +229,11 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
 }) {
   const action = useAction()
   const pauseAction = useAction()
-  const { status, notify } = useConsole()
+  const { status, reload: reloadStatus, notify } = useConsole()
   const hooks = status?.plugins?.active_hooks ?? []
   const pHooks = device.internal ? [] : devicePluginBadges(device, hooks)
   const [alias, setAlias] = useState(device.alias || '')
-  const [syncStock, setSyncStock] = useState(stockWebReady)
+  const [syncStock, setSyncStock] = useState(stockWebReady && !device.is_mesh_node)
   const [icon, setIcon] = useState(device.icon || '')
   const [role, setRole] = useState<Role>(device.role)
   const [uu, setUU] = useState(device.uu_coexist)
@@ -254,6 +254,9 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
           updated = await api<Device>(`/devices/${encodeURIComponent(device.mac)}`, 'PATCH', patch)
         }
         await reload()
+        if (device.is_mesh_node && 'alias' in patch) {
+          await reloadStatus()
+        }
         if (updated?.stock_sync_ok === true) {
           notify('已保存并同步到中兴原厂')
         } else if (updated?.stock_sync_ok === false) {
@@ -461,7 +464,7 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
           if (ignoreHighUpload !== !!device.ignore_high_upload) {
             patch.ignore_high_upload = ignoreHighUpload
           }
-          if (stockWebReady && syncStock && nextAlias && (changed.includes('alias') || nextAlias !== (device.stock_alias || ''))) {
+          if (!device.is_mesh_node && stockWebReady && syncStock && nextAlias && (changed.includes('alias') || nextAlias !== (device.stock_alias || ''))) {
             patch.alias = nextAlias
             patch.sync_stock = true
           }
@@ -470,12 +473,21 @@ function DeviceEditor({ device, close, reload, stockWebReady, showLimits, limits
       >
         <label>
           {t.alias}
-          <input name="alias" value={alias} onInput={(e) => setAlias(e.currentTarget.value)} placeholder={device.stock_alias || device.hostname} />
+          <input
+            name="alias"
+            value={alias}
+            onInput={(e) => setAlias(e.currentTarget.value)}
+            placeholder={device.stock_alias || device.mesh_name || device.hostname}
+          />
           {!device.alias && device.stock_alias && (
             <small class="muted">当前默认显示原厂备注「{device.stock_alias}」，留空即沿用原厂备注。</small>
           )}
         </label>
-        {stockWebReady ? (
+        {device.is_mesh_node ? (
+          <small class="muted">
+            子路由支持只读同步原厂名称；本地修改仅在 ZTEPlus 内生效，并自动更新拓扑卡片及下挂设备的上级标签。
+          </small>
+        ) : stockWebReady ? (
           <label class="row">
             <input
               type="checkbox"

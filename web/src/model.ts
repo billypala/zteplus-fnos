@@ -161,6 +161,9 @@ export interface DeviceTrafficReport {
   last_exported_at?: string
   export_overdue: boolean
   days_since_export?: number
+  wan_total_rx_bytes?: number
+  wan_total_tx_bytes?: number
+  wan_total_complete?: boolean
   wan_breakdown?: WANBreakdownStatus
   devices: DeviceTrafficItem[]
 }
@@ -317,6 +320,9 @@ export type UnreadAlertsSummary = {
 export interface MeshNode {
   id: string
   name: string
+  alias?: string
+  stock_name?: string
+  stock_alias?: string
   model?: string
   mac?: string
   ip?: string

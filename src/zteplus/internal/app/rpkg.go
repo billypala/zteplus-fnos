@@ -292,7 +292,16 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				lanIP = a.pluginIP.String()
 			}
 			usbMnt, usbID, _ := a.activeUSBVolume()
-			return map[string]any{
+			ports := hw.Ports
+			if ports == nil {
+				ports = []hwprofile.EthPort{}
+			}
+			radios := hw.Radios
+			if radios == nil {
+				radios = []hwprofile.RadioSummary{}
+			}
+			snap := map[string]any{
+				"model":         cur.ModelName,
 				"lan_ip":        lanIP,
 				"lan_bridge":    cur.Dataplane.BrIface,
 				"lan_cidr":      cur.Dataplane.LanCIDR,
@@ -300,11 +309,17 @@ func (a *App) signedHostOptions() rpkghost.Options {
 				"dns_port":      cur.DNS.EffectiveRealDNSPort(),
 				"host_vendor":   a.hostVendor(),
 				"hw_tier":       hw.Tier,
+				"ports":         ports,
+				"radios":        radios,
 				"usb_present":   hw.USB.Present,
 				"usb_connected": hw.USB.ConnectedDevices,
 				"usb_bound":     usbID != "",
 				"usb_mount":     usbMnt,
 			}
+			if topo := a.meshTopology(cur); topo != nil {
+				snap["mesh"] = topo
+			}
+			return snap
 		},
 		Free:    a.freeFunc,
 		Guard:   a.pluginMutationError,

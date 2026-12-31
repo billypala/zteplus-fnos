@@ -328,3 +328,65 @@ func TestNewFailureNeverLeavesConntrackAcctEnabledAndCloseRejectsMidShutdownTogg
 		t.Fatalf("acct=%q after shutdown, want 0", got)
 	}
 }
+
+func TestWANAccountTickSplitsAttributedUnattributed(t *testing.T) {
+	a, _, proc := newWANAcctTestApp(t)
+
+	// Two ARP devices so attribution has targets; 192.168.5.124 only ever
+	// appears as the reply side of an inbound DNAT flow (BT seeding).
+	arp := filepath.Join(t.TempDir(), "arp")
+	arpRows := "IP address HW type Flags HW address Mask Device\n" +
+		"192.168.5.23 0x1 0x2 02:00:00:00:00:23 * br0\n" +
+		"192.168.5.124 0x1 0x2 02:00:00:00:00:24 * br0\n"
+	if err := os.WriteFile(arp, []byte(arpRows), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.devs = stewards.NewDeviceRegistry(arp, "", nil, time.Now)
+	a.devs.Refresh()
+
+	if _, err := a.SetWANBreakdown(true); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	const (
+		scan1 = `ipv4     2 tcp      6 431997 ESTABLISHED src=192.168.5.23 dst=93.184.216.34 sport=51234 dport=443 packets=12 bytes=1200 src=93.184.216.34 dst=192.168.5.23 sport=443 dport=51234 packets=9 bytes=9500 [ASSURED] mark=0 use=1
+ipv4     2 udp      17 100 src=116.147.107.153 dst=1.2.3.4 sport=9000 dport=51413 packets=2 bytes=500 src=5.6.7.8 dst=116.147.107.153 sport=51413 dport=9000 packets=2 bytes=600 [ASSURED] mark=0 use=1
+ipv4     2 tcp      6 431997 ESTABLISHED src=198.51.100.7 dst=203.0.113.1 sport=40000 dport=51413 packets=40 bytes=4000 src=192.168.5.124 dst=198.51.100.7 sport=51413 dport=40000 packets=25 bytes=2500 [ASSURED] mark=0 use=1
+`
+		scan2 = `ipv4     2 tcp      6 431997 ESTABLISHED src=192.168.5.23 dst=93.184.216.34 sport=51234 dport=443 packets=13 bytes=1300 src=93.184.216.34 dst=192.168.5.23 sport=443 dport=51234 packets=10 bytes=9700 [ASSURED] mark=0 use=1
+ipv4     2 udp      17 100 src=116.147.107.153 dst=1.2.3.4 sport=9000 dport=51413 packets=3 bytes=700 src=5.6.7.8 dst=116.147.107.153 sport=51413 dport=9000 packets=3 bytes=800 [ASSURED] mark=0 use=1
+ipv4     2 tcp      6 431997 ESTABLISHED src=198.51.100.7 dst=203.0.113.1 sport=40000 dport=51413 packets=45 bytes=4500 src=192.168.5.124 dst=198.51.100.7 sport=51413 dport=40000 packets=26 bytes=2600 [ASSURED] mark=0 use=1
+`
+	)
+	if err := os.WriteFile(proc, []byte(scan1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.wanAccountTick()
+	if err := os.WriteFile(proc, []byte(scan2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.wanAccountTick()
+
+	st := a.WANBreakdownStatus()
+	// Scan 2 deltas: device .23 tx=100 rx=200 (outbound), device .124 tx=100
+	// rx=500 (inbound DNAT), router-local tx=200 rx=200.
+	if st.AttributedRxBytes != 700 || st.AttributedTxBytes != 200 {
+		t.Fatalf("attributed = %d/%d, want 700/200", st.AttributedRxBytes, st.AttributedTxBytes)
+	}
+	if st.UnattributedRxBytes != 200 || st.UnattributedTxBytes != 200 {
+		t.Fatalf("unattributed = %d/%d, want 200/200", st.UnattributedRxBytes, st.UnattributedTxBytes)
+	}
+
+	// The ledger carries both devices, including the inbound DNAT upload.
+	rep := a.DeviceTraffic(1, false)
+	byMAC := map[string]stewards.DeviceTrafficItem{}
+	for _, d := range rep.Devices {
+		byMAC[d.MAC] = d
+	}
+	if d := byMAC["02:00:00:00:00:23"]; d.WANRxBytes != 700 || d.WANTxBytes != 300 {
+		t.Fatalf("outbound device ledger = %+v, want rx=700 tx=300", d)
+	}
+	if d := byMAC["02:00:00:00:00:24"]; d.WANRxBytes != 4500 || d.WANTxBytes != 2600 {
+		t.Fatalf("inbound device ledger = %+v, want rx=4500 tx=2600 (directions swapped)", d)
+	}
+}

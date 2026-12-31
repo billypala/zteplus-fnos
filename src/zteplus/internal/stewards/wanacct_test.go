@@ -2,8 +2,10 @@ package stewards
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -309,5 +311,51 @@ func TestWANAccountingBaselineOverflowNeverDoubleCountsOnSlotRelease(t *testing.
 	deltas, err := w.Scan()
 	if err != nil || len(deltas) != 1 || deltas[0].TxBytes != 500 || deltas[0].RxBytes != 1000 {
 		t.Fatalf("Scan 3 post-admission growth = %+v, %v; want tx=500 rx=1000", deltas, err)
+	}
+}
+
+func TestWANAccountingInboundDNATAndHairpin(t *testing.T) {
+	dir := t.TempDir()
+	acctPath := filepath.Join(dir, "acct")
+	procPath := filepath.Join(dir, "conntrack")
+	if err := os.WriteFile(acctPath, []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestConntrack(t, procPath, "")
+	w := NewWANAccounting(WANAccountingOptions{
+		ProcPath: procPath,
+		AcctPath: acctPath,
+		IsLANClient: func(addr netip.Addr) bool {
+			s := addr.String()
+			return strings.HasPrefix(s, "192.168.5.") || s == "2408:1::2"
+		},
+	})
+	if err := w.Enable(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inbound DNAT (BT seeding / port forward): the reply side is the LAN
+	// client, so upload = reply bytes and download = original bytes.
+	// Hairpin NAT via the public address (both sides LAN) stays excluded.
+	writeTestConntrack(t, procPath, `ipv4     2 tcp      6 431997 ESTABLISHED src=198.51.100.7 dst=203.0.113.1 sport=40000 dport=51413 packets=40 bytes=4000 src=192.168.5.124 dst=198.51.100.7 sport=51413 dport=40000 packets=25 bytes=2500 [ASSURED] mark=0 use=1
+ipv4     2 tcp      6 431997 ESTABLISHED src=192.168.5.23 dst=203.0.113.1 sport=41000 dport=8443 packets=5 bytes=500 src=192.168.5.10 dst=192.168.5.23 sport=8443 dport=41000 packets=4 bytes=600 [ASSURED] mark=0 use=1
+ipv6     10 tcp      6 431997 ESTABLISHED src=2606:4700::1111 dst=2408:1::2 sport=44000 dport=443 packets=7 bytes=700 src=2408:1::2 dst=2606:4700::1111 sport=443 dport=44000 packets=3 bytes=300 [ASSURED] mark=0 use=1
+`)
+	deltas, err := w.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byIP := map[string]WANFlowDelta{}
+	for _, d := range deltas {
+		byIP[d.IP] = d
+	}
+	if len(byIP) != 2 {
+		t.Fatalf("scan IPs = %+v, want inbound v4 + v6 only", byIP)
+	}
+	if d := byIP["192.168.5.124"]; d.TxBytes != 2500 || d.RxBytes != 4000 {
+		t.Fatalf("inbound v4 delta = %+v, want tx=2500 rx=4000 (directions swapped)", d)
+	}
+	if d := byIP["2408:1::2"]; d.TxBytes != 300 || d.RxBytes != 700 {
+		t.Fatalf("inbound v6 delta = %+v, want tx=300 rx=700", d)
 	}
 }

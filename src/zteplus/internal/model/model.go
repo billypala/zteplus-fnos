@@ -392,6 +392,9 @@ type CPUStatus struct {
 type MeshNode struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
+	Alias         string `json:"alias,omitempty"`
+	StockName     string `json:"stock_name,omitempty"`
+	StockAlias    string `json:"stock_alias,omitempty"`
 	Model         string `json:"model,omitempty"`
 	MAC           string `json:"mac,omitempty"`
 	IP            string `json:"ip,omitempty"`

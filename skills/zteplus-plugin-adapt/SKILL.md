@@ -55,7 +55,7 @@ description: 将已有静态二进制、社区免编译 Lua 5.1 脚本或自定�
    - 支持最小权限声明 `host_api`：
      - `notify`：`POST $RPKG_HOST_API/notify`（默认签发；`{"title","message","level":"info|warn|error","key"}`，正文严格 `≤ 4 KiB` 纯文本、无附件），复用宿主 Bark/Telegram/PushPlus/Server酱/Webhook 渠道。**仅在真实状态跃迁时发送**，发请求前先释放锁、设 `5–8s` 超时并禁用代理（`Transport: &http.Transport{Proxy: nil}`）。
      - `devices:read`：`GET $RPKG_HOST_API/v1/devices` 获取局域网设备快照。
-     - `network:read`：`GET $RPKG_HOST_API/v1/network` 获取网络状态快照。
+     - `network:read`：`GET $RPKG_HOST_API/v1/network` 获取网络状态快照（含 `model`、`lan_ip`/`lan_cidr`/`wan_iface`、`ports`、`radios` 及检测到 EasyMesh 时的只读 `mesh` 子路由拓扑）。
      - `events:sub`：`GET $RPKG_HOST_API/v1/events` 订阅宿主 SSE 事件（30s 心跳）。支持的事件主题：既有 `device_online`、`device_offline`、`wan_changed`，以及新增 `pcdn_alert`、`device_new`、`health_alert`、`day_rolled`（时钟未同步期间宿主不发误报 `day_rolled`）。**`wan_changed` 标准信封**为 `{"type":"wan_changed","time":"...","payload":{"iface":"ppp0","up":true}}`（消费端应同时兼容 `payload` 嵌套与扁平字段，收到 `up != false` 时触发防抖后的立即重连/同步，而非傻等轮询周期）。
      - `summary:write`：`POST $RPKG_HOST_API/v1/summary` 上报纯内存短状态文本（≤ `256` 字符）与最多 `6` 个键值对指标（供面板卡片与 MCP 展示；MCP 读取时强制经过 `rpkghost.SanitizeMCPSummary` 脱敏并屏蔽敏感键）。
      - `plugins:read`（`v2.2 / RPKG v1.2` 新增，须设 `min_host_version: "2.2.0"`）：`GET $RPKG_HOST_API/v1/plugins` 返回 `{"plugins": [...]}`，仅包含严格脱敏的只读拓扑字段（`id`、`name`、`kind`、`running`、`state`、`web_ui_path`、`direct_ui_url`、`active_admin_port`、`lan_ports`），**绝不含**配置、密钥、令牌或公网 IP；适合 `ssh-tunnel v1.1.0` 等网关插件按机主勾选提供单端口泛域名入口（若直装到旧宿主遇到 `403`/`404` 应优雅降级为不支持自动发现而不报错中断）。

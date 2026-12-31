@@ -89,6 +89,7 @@ type DeviceTrafficReport struct {
 	TotalTxBytes       uint64                  `json:"total_tx_bytes"`
 	WANTotalRxBytes    uint64                  `json:"wan_total_rx_bytes,omitempty"`
 	WANTotalTxBytes    uint64                  `json:"wan_total_tx_bytes,omitempty"`
+	WANTotalComplete   bool                    `json:"wan_total_complete,omitempty"`
 	PCDNRatioThreshold float64                 `json:"pcdn_ratio_threshold"`
 	PCDNMinUploadMiB   uint64                  `json:"pcdn_min_upload_mib"`
 	LastExportedAt     string                  `json:"last_exported_at,omitempty"`
@@ -666,6 +667,7 @@ func (l *DeviceTrafficLedger) ReportWithWANCoverage(days int, devices []model.De
 		RetentionDays:      maxDays,
 		WANTotalRxBytes:    wanRx,
 		WANTotalTxBytes:    wanTx,
+		WANTotalComplete:   wanComplete,
 		PCDNRatioThreshold: ratioThreshold,
 		PCDNMinUploadMiB:   minUploadMiB,
 		Devices:            []DeviceTrafficItem{},
