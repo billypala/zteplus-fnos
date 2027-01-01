@@ -23,7 +23,7 @@ declare const DEMO_TOOLS: {
   stock_tuning: boolean
   stock_web?: boolean
 }[]
-const updateNotes = '### 体验优化\n\n- 工具箱单份冷备默认导出带同机校验清单的压缩包，换手机或重装后可直接导入还原\n- 工具箱迁移包支持纳入手机端当前选中的上传 SSH 私钥，并修复 BE3600 Pro 原厂 UU 冷备识别\n- 路由器开机自动同步实际局域网网段，修改路由器管理 IP 后无需手动调整配置\n\n### 问题修复\n\n- 修复部分机型外网流量拆分数值虚高的问题，同时保证高速下载不截断（感谢 @Chen1250734885，#86）\n- 修复 IPv6 端口放行重拨后失效、ZTEPlus-Lite 0.2.5-beta 冷启动未拉取广告订阅与闪存插件 USB 掉盘问题\n- 加固 512M 机型插件总内存池上限、内存运行日志轮转，并自动修复旧 64m 内存盘与早期 SSH 阻塞脚本'
+const updateNotes = '### 问题修复\n\n- 修复高负载测速时实时网速曲线每隔约 10 秒规律掉一半并伴随虚高锯齿的问题\n- 修复部分短弹窗被异常拉长至全屏高度，以及手机端弹窗底部按钮边缘被裁切的问题\n- 修复自动更新建议提示误用红色告警底色，以及清空流量弹窗间距异常等界面细节问题\n\n### 体验优化\n\n- 网速单位切换菜单改用面板统一下拉组件，重启弹窗与系统页布局更紧凑协调'
 const epoch = 'demo-session'
 const events: Body[] = []
 const automation: { rules: Body[]; history: Body[]; revision: number } = {

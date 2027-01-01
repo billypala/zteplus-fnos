@@ -47,6 +47,13 @@ func DefaultPCDNConfig() PCDNConfig {
 	return PCDNConfig{Enabled: false, RatioThreshold: 0.80, MinUploadMiB: 512, WindowMinutes: 60}
 }
 
+const (
+	// minRateIntervalSec prevents a compressed sub-250ms tick (e.g. a
+	// back-to-back ticker fire right after a scheduler stall) from dividing a
+	// short burst by a tiny dt and drawing a fake spike on the live chart.
+	minRateIntervalSec = 0.25
+)
+
 type netCounters struct{ Rx, Tx uint64 }
 
 type cpuTimes struct{ total, idle uint64 }
@@ -87,14 +94,16 @@ type Monitor struct {
 	fallbackPerIP      map[string]int
 	fallbackWANPerIP   map[string]int
 
-	pcdn       PCDNConfig
-	pcdnActive bool
-	lastStatus model.WANStatus
+	pcdn          PCDNConfig
+	pcdnActive    bool
+	lastStatus    model.WANStatus
+	lastWANSource string
 
 	dualWANProvider  DualWANMetaProvider
 	ifaceIPCheck     IfaceIPChecker
 	dualWANMeta      DualWANMeta
 	dualWANCheckedAt time.Time
+	dualWANAsync     bool
 	curWANBytes      map[string]model.WANBucketBytes
 	dailyWANBytes    map[string]model.WANBucketBytes
 
@@ -261,6 +270,7 @@ func (m *Monitor) Tick() model.TrafficSample {
 			if samePort && cache.continuous(&m.cache) {
 				rx = cache.live.sum.Rx - m.cache.live.sum.Rx
 				tx = cache.live.sum.Tx - m.cache.live.sum.Tx
+				seconds = cache.live.rateSeconds(m.cache.live, dt)
 			} else if samePort && !m.cache.checked.IsZero() {
 				// A missed cache report can force an early hardware read.
 				rawSec := now.Sub(m.cache.checked).Seconds()
@@ -270,9 +280,20 @@ func (m *Monitor) Tick() model.TrafficSample {
 					seconds = rawSec
 				}
 			}
-			if seconds > 0 {
+			if seconds >= minRateIntervalSec {
 				rxB = int64(float64(rx) * 8 / seconds)
 				txB = int64(float64(tx) * 8 / seconds)
+			} else if seconds > 0 {
+				if !multi {
+					rxB, txB = m.lastStatus.RxBps, m.lastStatus.TxBps
+				} else {
+					for _, prevLink := range m.lastStatus.Interfaces {
+						if prevLink.ID == sl.ID && prevLink.Iface == sl.Iface {
+							rxB, txB = prevLink.RxBps, prevLink.TxBps
+							break
+						}
+					}
+				}
 			}
 			// A hardware reset prevents reconciliation for that direction.
 			// Keep observed bytes without turning the reset into a live spike.
@@ -351,6 +372,16 @@ func (m *Monitor) Tick() model.TrafficSample {
 		status.DualWAN = buildDualWANInfo(meta, slots)
 	}
 	m.lastStatus = status
+	switch {
+	case multi:
+		m.lastWANSource = "multi"
+	case cache.port.name != "":
+		m.lastWANSource = "switch:" + cache.port.name
+	case primary != "":
+		m.lastWANSource = "netdev:" + primary
+	default:
+		m.lastWANSource = ""
+	}
 	alertFn := m.alert
 	m.mu.Unlock()
 	if alertEvt != nil && alertFn != nil {

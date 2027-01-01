@@ -972,7 +972,7 @@ function AboutCard() {
       }
       side={<Badge tone="teal">GPL-3.0 开源</Badge>}
     >
-      <p>面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
+      <p>面向中兴原厂固件路由器（巡天 BE3600 Pro / BE5100 / BE5100 Pro+ / 问天 BE6800 Pro+ / BE7200 Pro+ / BE7200 Max / 星云 MAX 等机型）的零刷机开源增强控制台，完整保留原厂 Wi-Fi 7 与硬件加速。</p>
       <div class="about-links">
         <a class="btn" href={repoURL} target="_blank" rel="noreferrer">
           GitHub 仓库
@@ -1126,34 +1126,34 @@ function SystemPowerModal({
             <small class="muted">当前运行环境不支持直接重启（如演示模式）。</small>
           )}
           <Failure error={error} />
-          <div class="inset stack tight">
-            <div class="row between wrap">
+          <div class="inset power-option">
+            <div class="stack tight">
               <b>重启面板服务</b>
-              <Button
-                icon={<RefreshCw />}
-                busy={busyAction === 'restart'}
-                disabled={!!busyAction || !!updatePending || !canRestart}
-                onClick={() => void trigger('restart')}
-              >
-                重启面板服务
-              </Button>
+              <small>仅重启 ZTEPlus 面板与插件，约 2–5 秒恢复，原厂 Wi-Fi 与宽带不断线。</small>
             </div>
-            <small>仅重启 ZTEPlus 面板与插件进程，约 2–5 秒恢复；不重启路由器，原厂 Wi-Fi 与宽带不断线。</small>
+            <Button
+              icon={<RefreshCw />}
+              busy={busyAction === 'restart'}
+              disabled={!!busyAction || !!updatePending || !canRestart}
+              onClick={() => void trigger('restart')}
+            >
+              重启服务
+            </Button>
           </div>
-          <div class="inset stack tight">
-            <div class="row between wrap">
+          <div class="inset power-option">
+            <div class="stack tight">
               <b>重启路由器</b>
-              <Button
-                kind="danger"
-                icon={<Power />}
-                busy={busyAction === 'reboot'}
-                disabled={!!busyAction || !!updatePending || !canReboot}
-                onClick={() => void trigger('reboot')}
-              >
-                重启路由器
-              </Button>
+              <small>先安全停止插件并保存今日流量与闪存数据，全屋网络与 Wi-Fi 将中断约 1–2 分钟。</small>
             </div>
-            <small>先安全停止插件、保存今日流量并同步闪存与 USB 数据，再重启整台路由器；全屋网络与 Wi-Fi 将中断约 1–2 分钟。</small>
+            <Button
+              kind="danger"
+              icon={<Power />}
+              busy={busyAction === 'reboot'}
+              disabled={!!busyAction || !!updatePending || !canReboot}
+              onClick={() => void trigger('reboot')}
+            >
+              立即重启
+            </Button>
           </div>
           <div class="modal-foot">
             <Button disabled={!!busyAction} onClick={close}>取消</Button>
@@ -1383,7 +1383,7 @@ export default function System() {
                     const adminURL = node.online ? meshAdminURL(node.ip) : ''
                     const meta = [
                       formatMeshBackhaul(node),
-                      node.online ? `${count(node.client_count)} 台终端` : '',
+                      node.online && !node.stock_offline ? `${count(node.client_count)} 台终端` : '',
                       node.online && (node.uptime_seconds ?? 0) > 0 ? `在线 ${uptime(node.uptime_seconds!)}` : '',
                       node.parent_name && (node.hops ?? 1) > 1 ? `经由 ${node.parent_name}` : '',
                     ].filter(Boolean)
@@ -1402,7 +1402,7 @@ export default function System() {
                         }}
                       >
                         <div class="system-mesh-card-top">
-                          <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                          <i class={`mesh-dot ${node.online ? (node.stock_offline ? 'warn' : 'on') : 'off'}`} />
                           <div class="system-mesh-card-id">
                             <b class="truncate">{node.name}</b>
                             {node.model && node.model !== node.name && <small class="truncate">{node.model}</small>}

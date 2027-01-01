@@ -19,6 +19,7 @@ import {
 } from 'lucide-preact'
 import { api, exportFile, useRemote } from './api'
 import { chartScale } from './chart'
+import { chartAxisMeta, SPEED_UNITS, type SpeedUnit } from './speed-unit'
 import { DeviceList } from './devices'
 import {
   deviceTrafficBytes,
@@ -65,6 +66,7 @@ import {
   names,
   percent,
   Read,
+  Select,
   Selection,
   speed,
   State,
@@ -73,6 +75,7 @@ import {
   uptime,
   useAction,
   useConsole,
+  useSpeedUnit,
 } from './ui'
 
 type History = { bucket_seconds: number; points: HistoryPoint[] | null }
@@ -85,11 +88,11 @@ export const ifaceLabel = (iface: string) =>
 type Sample = { x: number; rx_bps: number; tx_bps: number }
 type View = { samples: Sample[]; span: number; scale: number; end: number }
 
-function chartView(points: Rate[]): View {
+function chartView(points: Rate[], unit: SpeedUnit): View {
   const end = Date.parse(points[points.length - 1].time)
   const samples = points.map(p => ({ ...p, x: (Date.parse(p.time) - end) / 1000 }))
   const peak = points.reduce((max, p) => Math.max(max, p.rx_bps, p.tx_bps), 0)
-  return { samples, span: Math.max(1, -samples[0].x), scale: chartScale(peak), end }
+  return { samples, span: Math.max(1, -samples[0].x), scale: chartScale(peak, unit), end }
 }
 
 function interpolate(a: Sample, b: Sample, t: number): Sample {
@@ -225,19 +228,21 @@ function curve(data: Sample[], key: Direction, gap: number) {
 function RateChart({
   points,
   range,
+  unit,
   spansCalendarDay = false,
   seriesClasses = ['blue', 'upload'],
   seriesLabels,
 }: {
   points: Rate[]
   range: Range
+  unit: SpeedUnit
   spansCalendarDay?: boolean
   seriesClasses?: [string, string]
   seriesLabels?: [string, string]
 }) {
   const [cursor, highlight] = useState<string | null>(null)
   const index = cursor === null ? -1 : points.findIndex(p => p.time === cursor)
-  const target = useMemo(() => chartView(points), [points])
+  const target = useMemo(() => chartView(points, unit), [points, unit])
   const { samples, span, scale } = useChartView(target, range, index >= 0)
   useLayoutEffect(() => highlight(null), [range])
   const paths = useMemo(() => directions.map(key => curve(samples, key, range === 'live' ? 8 : 90)), [samples, range])
@@ -248,15 +253,15 @@ function RateChart({
   // Tick labels change once per reading, independently of the animated viewport.
   const { unitLabel, levels, ticks } = useMemo(() => {
     const { scale, end, span } = target
-    const unit = scale >= 1e9 ? 1e9 : scale >= 1e6 ? 1e6 : scale >= 1000 ? 1000 : 1
+    const { divisor, unitLabel } = chartAxisMeta(scale, unit)
     const stops = [0, 1, 2, 3, 4]
-    const levels = stops.map(n => Number(((n * scale) / unit / 4).toFixed(2)))
+    const levels = stops.map(n => Number(((n * scale) / divisor / 4).toFixed(2)))
     const ticks = stops.map(n => {
       const tick = new Date(end - span * 1000 * (1 - n / 4))
       return formatHistoryTick(tick, range, spansCalendarDay)
     })
-    return { unitLabel: speed(unit).split(' ')[1], levels, ticks }
-  }, [target, range, spansCalendarDay])
+    return { unitLabel, levels, ticks }
+  }, [target, range, spansCalendarDay, unit])
   function inspect(clientX: number, chart: HTMLElement) {
     const rect = chart.getBoundingClientRect()
     const x = ((clientX - rect.right) / rect.width) * target.span
@@ -317,11 +322,11 @@ function RateChart({
             {range === '24h' || range === 'all' || spansCalendarDay ? formatHistoryTick(new Date(focus.time), range, spansCalendarDay) : time(focus.time, false)}
             <span class={seriesClasses[0]}>
               {seriesLabels ? <b>{seriesLabels[0]}</b> : <ArrowDown />}
-              {speed(focus.rx_bps)}
+              {speed(focus.rx_bps, unit)}
             </span>
             <span class={seriesClasses[1]}>
               {seriesLabels ? <b>{seriesLabels[1]}</b> : <ArrowUp />}
-              {speed(focus.tx_bps)}
+              {speed(focus.tx_bps, unit)}
             </span>
           </div>
         </div>
@@ -335,6 +340,7 @@ function RateChart({
 
 function Plot({ compact = false }: { compact?: boolean }) {
   const { status, history, sample, live, connecting } = useConsole()
+  const [speedUnit, setSpeedUnit] = useSpeedUnit()
   const [range, setRange] = useState<Range>(compact ? 'live' : '24h')
   const [wanView, setWanView] = useState<string>('all')
   const [compareDir, setCompareDir] = useState<Direction>('rx_bps')
@@ -427,13 +433,23 @@ function Plot({ compact = false }: { compact?: boolean }) {
         </>
       }
       side={
-        <div class="tabs">
-          <Selection value={range} />
-          {ranges.map((key) => (
-            <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}>
-              {t.ranges[key]}
-            </button>
-          ))}
+        <div class="plot-controls">
+          <Select
+            class="speed-unit-select"
+            aria-label="网速单位"
+            menuMinWidth={104}
+            value={speedUnit}
+            options={[...SPEED_UNITS]}
+            onChange={(v) => setSpeedUnit(v as SpeedUnit)}
+          />
+          <div class="tabs">
+            <Selection value={range} />
+            {ranges.map((key) => (
+              <button key={key} onClick={() => setRange(key)} aria-pressed={range === key}>
+                {t.ranges[key]}
+              </button>
+            ))}
+          </div>
         </div>
       }
     >
@@ -476,7 +492,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
       )}
       <div class="speeds">
         {directions.map((key, i) => {
-          const [value, unit] = rates ? speed(rates[key]).split(' ') : ['—', '']
+          const [value, unit] = rates ? speed(rates[key], speedUnit).split(' ') : ['—', '']
           const cls = isCompare ? (i ? 'wan2' : 'blue') : i ? 'upload' : 'blue'
           const w = isCompare ? liveWans[i] : undefined
           const label = isCompare
@@ -493,7 +509,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
                 <span class="speed-label">{label}</span>
               </span>
               <strong>{value}</strong> <small>{unit}</small>
-              {summary?.peak && <small class="speed-peak">峰值 {speed(summary.peak[key])}</small>}
+              {summary?.peak && <small class="speed-peak">峰值 {speed(summary.peak[key], speedUnit)}</small>}
             </div>
           )
         })}
@@ -503,6 +519,7 @@ function Plot({ compact = false }: { compact?: boolean }) {
           <RateChart
             points={points}
             range={displayed}
+            unit={speedUnit}
             spansCalendarDay={summary?.spansCalendarDay}
             seriesClasses={chartClasses}
             seriesLabels={compareLabels}
@@ -535,8 +552,8 @@ function Plot({ compact = false }: { compact?: boolean }) {
                     {!w.up && <span class="wan-off-tag">未连接</span>}
                   </span>
                   <span class="wan-row-rates">
-                    <span class={idx === 1 ? 'wan2' : 'blue'}>↓ {speed(w.rx_bps)}</span>
-                    <span class="upload">↑ {speed(w.tx_bps)}</span>
+                    <span class={idx === 1 ? 'wan2' : 'blue'}>↓ {speed(w.rx_bps, speedUnit)}</span>
+                    <span class="upload">↑ {speed(w.tx_bps, speedUnit)}</span>
                     <small class="wan-row-daily">今日 {bytes(w.daily_rx_bytes + w.daily_tx_bytes)}</small>
                   </span>
                 </div>
@@ -739,14 +756,18 @@ function RouterCard() {
                   class="mesh-node-btn"
                   onClick={() => setActiveNodeId(node.id)}
                 >
-                  <i class={`mesh-dot ${node.online ? 'on' : 'off'}`} />
+                  <i class={`mesh-dot ${node.online ? (node.stock_offline ? 'warn' : 'on') : 'off'}`} />
                   <span class="mesh-node-main">
                     <b class="truncate">{node.name}</b>
                     <small class="truncate">{formatMeshBackhaul(node)}</small>
                   </span>
                   <span class="mesh-node-right">
                     {node.online ? (
-                      <span class="mesh-clients">{count(node.client_count)} 台</span>
+                      node.stock_offline ? (
+                        <span class="mesh-off-pill">原厂离线</span>
+                      ) : (
+                        <span class="mesh-clients">{count(node.client_count)} 台</span>
+                      )
                     ) : (
                       <span class="mesh-off-pill">离线</span>
                     )}
@@ -1142,7 +1163,15 @@ function DeviceTrafficCard() {
           >
             JSON
           </Button>
-          <Button kind="ghost" icon={<Trash2 />} disabled={!items.length} onClick={() => setConfirmClear(true)}>
+          <Button
+            kind="ghost"
+            icon={<Trash2 />}
+            disabled={!items.length}
+            onClick={() => {
+              setClearScope(wanMode || wanTotals.rx + wanTotals.tx > 0 ? 'wan' : 'all')
+              setConfirmClear(true)
+            }}
+          >
             清空
           </Button>
         </div>
@@ -1289,14 +1318,16 @@ function DeviceTrafficCard() {
           }}
           success={clearScope === 'wan' ? '已清空外网拆分口径的累计数据' : '已清空全部按设备累计流量'}
         >
-          <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
-          <div class="wan-pills" role="group" aria-label="清空范围">
-            <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
-              仅外网拆分口径（保留总流量）
-            </button>
-            <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
-              全部累计（含总流量）
-            </button>
+          <div class="stack tight">
+            <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
+            <div class="wan-pills" role="group" aria-label="清空范围">
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
+                仅外网拆分口径（保留总流量）
+              </button>
+              <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
+                全部累计（含总流量）
+              </button>
+            </div>
           </div>
         </Confirm>
       )}

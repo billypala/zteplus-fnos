@@ -633,8 +633,10 @@ func (l *DeviceTrafficLedger) ClearTraffic(scope string, days int) int {
 		delete(l.days, dayKey)
 	}
 	l.pendingWAN = nil
-	l.dirty = true
-	l.gen++
+	if cleared > 0 {
+		l.dirty = true
+		l.gen++
+	}
 	return cleared
 }
 

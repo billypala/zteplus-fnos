@@ -1643,6 +1643,13 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 			return abortBeforeDelete(fmt.Errorf("%w: 无法读取内存备份目录可用空间，已中止就地升级: %v", ErrSpace, tmpErr))
 		}
 		if tmpFree < liveTotalBytes+4<<20 {
+			if m.reclaimStoppedRuntimeCacheLocked() > 0 {
+				if refreshed, rerr := m.o.Free(m.o.Runtime); rerr == nil {
+					tmpFree = refreshed
+				}
+			}
+		}
+		if tmpFree < liveTotalBytes+4<<20 {
 			return abortBeforeDelete(formatSpaceError(tmpFree, liveTotalBytes, 4<<20))
 		}
 		bakDir, bakErr := os.MkdirTemp(m.o.Runtime, ".rpkg-upgrade-bak-*")
@@ -1981,6 +1988,9 @@ func (m *Manager) install(ctx context.Context, r io.ReaderAt, size int64, pubKey
 	if err := m.switchVersionLocked(mp, heavyStage, stage, false, inPlace); err != nil {
 		return failInPlace(err)
 	}
+	// Evict superseded version's unreferenced .exec-cache before starting the
+	// new binary so upgrades avoid a double-peak in tmpfs and wasted retries.
+	m.pruneExecCacheLocked()
 	m.emitEvent("plugin.install", "success")
 
 	// Auto-restart if previously running; rollback automatically on immediate failure.
@@ -3169,6 +3179,9 @@ func (m *Manager) Stop(ctx context.Context, id string, clearAutostart bool) (Ite
 		saveErr = m.saveLocked()
 	}
 	err := errors.Join(saveErr, m.stopLocked(ctx, p))
+	if m.plugins[id] == p {
+		m.evictStoppedPluginExecCacheLocked(p)
+	}
 	m.publishLocked()
 	m.emitEvent("plugin.stop", outcomeStr(err))
 	return m.itemLocked(p), err
@@ -4975,6 +4988,10 @@ func (m *Manager) MCPStatus() []MCPStatus {
 func (m *Manager) ReclaimStoppedRuntimeCache() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.reclaimStoppedRuntimeCacheLocked()
+}
+
+func (m *Manager) reclaimStoppedRuntimeCacheLocked() int64 {
 	known := make(map[string]bool, len(m.plugins))
 	active := make(map[string]bool, len(m.plugins))
 	for id, p := range m.plugins {
@@ -4982,7 +4999,7 @@ func (m *Manager) ReclaimStoppedRuntimeCache() int64 {
 			continue
 		}
 		known[id] = true
-		if p.proc != nil || p.startDone != nil {
+		if p.proc != nil || p.startDone != nil || p.reloading {
 			active[id] = true
 		}
 	}
@@ -5044,6 +5061,9 @@ func (m *Manager) StopAll(ctx context.Context) error {
 		p.retryAt = time.Time{}
 		if err := m.stopLocked(ctx, p); err != nil && firstErr == nil {
 			firstErr = err
+		}
+		if m.plugins[p.rec.ID] == p {
+			m.evictStoppedPluginExecCacheLocked(p)
 		}
 	}
 	m.publishLocked()

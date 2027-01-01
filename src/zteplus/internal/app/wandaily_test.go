@@ -310,3 +310,246 @@ func TestRestoreWANDailyHandlesDifferentBootIDAndBridgeFallback(t *testing.T) {
 		t.Fatalf("br0 fallback restore = rx=%d tx=%d, want 10000/5000", rx2, tx2)
 	}
 }
+
+func TestRestoreWANDailySkipsCrossSourceDiffOnHotUpgrade(t *testing.T) {
+	origBoot := readSystemBootID
+	origSource := readWANCounterSource
+	t.Cleanup(func() {
+		readSystemBootID = origBoot
+		readWANCounterSource = origSource
+	})
+	readSystemBootID = func() string { return "boot-1" }
+
+	loc := time.Local
+	now := time.Date(2026, 12, 31, 16, 30, 0, 0, loc)
+	const gib = uint64(1024 * 1024 * 1024)
+
+	t.Run("legacy_v245_netdev_to_v246_switch_no_spike", func(t *testing.T) {
+		readWANCounterSource = func(*stewards.Monitor) string { return "switch:eth0" }
+		a := newWANDailyTestAppAt(t, t.TempDir())
+		a.opts.Now = func() time.Time { return now }
+		// Live switch counter is 100 GiB (1x), while legacy v2.4.5 snapshot
+		// saved 200 GiB from 2x ppp0 with empty WanSource in the same boot.
+		proc := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(100*gib, 10*gib),
+		}
+		a.mon = stewards.NewMonitor(proc, "ppp0", func() time.Time { return now }, nil)
+		a.mon.Tick()
+		if err := stewards.WriteWANDailySnapshot(a.wanDailyPath, stewards.WANDailySnapshot{
+			Version: 1, Date: "2026-12-31", RxBytes: 2 * gib, TxBytes: 512 * 1024 * 1024,
+			WanRxAtSave: 200 * gib, WanTxAtSave: 10 * gib, BootID: "boot-1", WanIface: "ppp0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.restoreWANDaily()
+		_, rx, tx := a.mon.DailyWAN()
+		if rx != 2*gib || tx != 512*1024*1024 {
+			t.Fatalf("cross-source hot-upgrade inflated daily: rx=%d tx=%d, want %d/%d", rx, tx, 2*gib, 512*1024*1024)
+		}
+	})
+
+	t.Run("different_switch_port_same_boot_no_spike", func(t *testing.T) {
+		readWANCounterSource = func(*stewards.Monitor) string { return "switch:eth4" }
+		a := newWANDailyTestAppAt(t, t.TempDir())
+		a.opts.Now = func() time.Time { return now }
+		proc := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(50*gib, 5*gib),
+		}
+		a.mon = stewards.NewMonitor(proc, "ppp0", func() time.Time { return now }, nil)
+		a.mon.Tick()
+		if err := stewards.WriteWANDailySnapshot(a.wanDailyPath, stewards.WANDailySnapshot{
+			Version: 1, Date: "2026-12-31", RxBytes: 2 * gib, TxBytes: gib,
+			WanRxAtSave: 100 * gib, WanTxAtSave: 10 * gib, BootID: "boot-1", WanIface: "ppp0", WanSource: "switch:eth0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.restoreWANDaily()
+		_, rx, tx := a.mon.DailyWAN()
+		if rx != 2*gib || tx != gib {
+			t.Fatalf("port-switch restore inflated daily: rx=%d tx=%d, want %d/%d", rx, tx, 2*gib, gib)
+		}
+	})
+
+	t.Run("same_switch_source_same_boot_recovers_gap", func(t *testing.T) {
+		readWANCounterSource = func(*stewards.Monitor) string { return "switch:eth0" }
+		a := newWANDailyTestAppAt(t, t.TempDir())
+		a.opts.Now = func() time.Time { return now }
+		proc := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(100*gib+50_000, 10*gib+20_000),
+		}
+		a.mon = stewards.NewMonitor(proc, "ppp0", func() time.Time { return now }, nil)
+		a.mon.Tick()
+		if err := stewards.WriteWANDailySnapshot(a.wanDailyPath, stewards.WANDailySnapshot{
+			Version: 1, Date: "2026-12-31", RxBytes: 2 * gib, TxBytes: gib,
+			WanRxAtSave: 100 * gib, WanTxAtSave: 10 * gib, BootID: "boot-1", WanIface: "ppp0", WanSource: "switch:eth0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.restoreWANDaily()
+		_, rx, tx := a.mon.DailyWAN()
+		if rx != 2*gib+50_000 || tx != gib+20_000 {
+			t.Fatalf("same switch source gap = rx=%d tx=%d, want %d/%d", rx, tx, 2*gib+50_000, gib+20_000)
+		}
+	})
+
+	t.Run("legacy_v245_sr7410_switch_to_netdev_no_spike", func(t *testing.T) {
+		readWANCounterSource = func(m *stewards.Monitor) string { return m.WANCounterSource() }
+		a := newWANDailyTestAppAt(t, t.TempDir())
+		a.hw.BoardType = "SR7410"
+		a.opts.Now = func() time.Time { return now }
+		// v2.4.5 SR7410 saved hardware switch counter (60M) without WanSource.
+		// After upgrading and falling back to logical ppp0 (220M 2x counter)
+		// in the same boot, restore must NOT add 220M - 60M = 160M.
+		proc := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(220_000_000, 3_000_000),
+		}
+		a.mon = stewards.NewMonitor(proc, "ppp0", func() time.Time { return now }, nil)
+		a.mon.Tick()
+		if err := stewards.WriteWANDailySnapshot(a.wanDailyPath, stewards.WANDailySnapshot{
+			Version: 1, Date: "2026-12-31", RxBytes: 50_000_001, TxBytes: 1_000_001,
+			WanRxAtSave: 60_000_001, WanTxAtSave: 2_000_001, BootID: "boot-1", WanIface: "ppp0",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.restoreWANDaily()
+		_, rx, tx := a.mon.DailyWAN()
+		if rx != 50_000_001 || tx != 1_000_001 {
+			t.Fatalf("legacy SR7410 switch->netdev restore = rx=%d tx=%d, want 50000001/1000001", rx, tx)
+		}
+	})
+
+	t.Run("flush_save_switch_then_fallback_to_netdev_no_spike", func(t *testing.T) {
+		base := t.TempDir()
+		readWANCounterSource = func(*stewards.Monitor) string { return "switch:eth0" }
+		a1 := newWANDailyTestAppAt(t, base)
+		a1.opts.Now = func() time.Time { return now }
+		proc1 := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(60_000_001, 2_000_001),
+		}
+		a1.mon = stewards.NewMonitor(proc1, "ppp0", func() time.Time { return now }, nil)
+		a1.mon.Tick()
+		if !a1.mon.RestoreDailyWAN("2026-12-31", 50_000_001, 1_000_001) {
+			t.Fatal("could not seed a1 daily counters")
+		}
+		a1.mon.Flush()
+		a1.saveWANDaily()
+
+		snap, err := stewards.ReadWANDailySnapshot(a1.wanDailyPath)
+		if err != nil {
+			t.Fatalf("read saved snapshot: %v", err)
+		}
+		if snap.WanSource != "switch:eth0" {
+			t.Fatalf("saved WanSource after Flush = %q, want switch:eth0", snap.WanSource)
+		}
+
+		// Restart in same boot pinned to logical ppp0 whose cumulative counter
+		// is 220M (2x double-counted); restore must keep 50_000_001, not jump to 210M.
+		readWANCounterSource = func(m *stewards.Monitor) string { return m.WANCounterSource() }
+		a2 := newWANDailyTestAppAt(t, base)
+		a2.opts.Now = func() time.Time { return now }
+		proc2 := wanDailyProc{
+			"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\n",
+			"/proc/net/dev":   wanDailyNetDev(220_000_000, 3_000_000),
+		}
+		a2.mon = stewards.NewMonitor(proc2, "ppp0", func() time.Time { return now }, nil)
+		a2.mon.Tick()
+		a2.restoreWANDaily()
+		_, rx, tx := a2.mon.DailyWAN()
+		if rx != 50_000_001 || tx != 1_000_001 {
+			t.Fatalf("switch->netdev fallback restore = rx=%d tx=%d, want 50000001/1000001", rx, tx)
+		}
+	})
+}
+
+func TestWANDailyDualWANPerLinkSurvivesRestart(t *testing.T) {
+	origBoot := readSystemBootID
+	t.Cleanup(func() { readSystemBootID = origBoot })
+	readSystemBootID = func() string { return "boot-dual" }
+
+	dualNetDev := func(rx1, tx1, rx2, tx2 uint64) string {
+		return fmt.Sprintf(
+			"Inter-|   Receive                                                |  Transmit\n"+
+				" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"+
+				"  lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"+
+				"  ppp0: %d 1 0 0 0 0 0 0 %d 1 0 0 0 0 0 0\n"+
+				"  nbif1: %d 1 0 0 0 0 0 0 %d 1 0 0 0 0 0 0\n",
+			rx1, tx1, rx2, tx2,
+		)
+	}
+
+	loc := time.Local
+	now := time.Date(2027, 1, 1, 20, 0, 0, 0, loc)
+	base := t.TempDir()
+
+	a1 := newWANDailyTestAppAt(t, base)
+	a1.opts.Now = func() time.Time { return now }
+	proc1 := wanDailyProc{
+		"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\nnbif1 00000000 0200000A 0003\n",
+		"/proc/net/dev":   dualNetDev(1000, 500, 2000, 800),
+	}
+	a1.mon = stewards.NewMonitor(proc1, "", func() time.Time { return now }, nil)
+	a1.mon.SetDualWANProvider(func(context.Context) stewards.DualWANMeta {
+		return stewards.DualWANMeta{Enabled: true, Mode: "load_balance", Ratio: "10:1", WAN1Proto: "PPPoE", WAN2Proto: "DHCP"}
+	})
+	a1.mon.SetIfaceIPChecker(func(string) bool { return true })
+	a1.mon.Tick()
+	now = now.Add(5 * time.Second)
+	proc1["/proc/net/dev"] = dualNetDev(501_000, 50_500, 102_000, 20_800)
+	a1.mon.Tick() // wan1 delta=500k/50k, wan2 delta=100k/20k
+	a1.saveWANDaily()
+
+	snap, err := stewards.ReadWANDailySnapshot(a1.wanDailyPath)
+	if err != nil {
+		t.Fatalf("read dual-WAN snapshot: %v", err)
+	}
+	if snap.WanSource != "multi" || snap.RxBytes != 600_000 || snap.TxBytes != 70_000 {
+		t.Fatalf("saved dual-WAN snapshot = %+v, want multi 600000/70000", snap)
+	}
+	if snap.WANs["wan1"].RxBytes != 500_000 || snap.WANs["wan1"].TxBytes != 50_000 ||
+		snap.WANs["wan2"].RxBytes != 100_000 || snap.WANs["wan2"].TxBytes != 20_000 {
+		t.Fatalf("saved per-link WANs = %+v", snap.WANs)
+	}
+
+	// Simulate service restart in the same boot with live counters unchanged at startup,
+	// then advance one tick and verify both aggregate and per-link daily totals continue cleanly.
+	a2 := newWANDailyTestAppAt(t, base)
+	a2.opts.Now = func() time.Time { return now }
+	proc2 := wanDailyProc{
+		"/proc/net/route": "Iface Destination Gateway Flags\nppp0 00000000 0100000A 0003\nnbif1 00000000 0200000A 0003\n",
+		"/proc/net/dev":   dualNetDev(501_000, 50_500, 102_000, 20_800),
+	}
+	a2.mon = stewards.NewMonitor(proc2, "", func() time.Time { return now }, nil)
+	a2.mon.SetDualWANProvider(func(context.Context) stewards.DualWANMeta {
+		return stewards.DualWANMeta{Enabled: true, Mode: "load_balance", Ratio: "10:1", WAN1Proto: "PPPoE", WAN2Proto: "DHCP"}
+	})
+	a2.mon.SetIfaceIPChecker(func(string) bool { return true })
+	a2.mon.Tick()
+	a2.restoreWANDaily()
+
+	wan := a2.mon.WAN()
+	if wan.DailyRxBytes != 600_000 || wan.DailyTxBytes != 70_000 {
+		t.Fatalf("restored aggregate dual-WAN daily = %d/%d, want 600000/70000", wan.DailyRxBytes, wan.DailyTxBytes)
+	}
+	if len(wan.Interfaces) != 2 ||
+		wan.Interfaces[0].DailyRxBytes != 500_000 || wan.Interfaces[0].DailyTxBytes != 50_000 ||
+		wan.Interfaces[1].DailyRxBytes != 100_000 || wan.Interfaces[1].DailyTxBytes != 20_000 {
+		t.Fatalf("restored per-link interfaces = %+v", wan.Interfaces)
+	}
+
+	now = now.Add(5 * time.Second)
+	proc2["/proc/net/dev"] = dualNetDev(511_000, 51_500, 107_000, 21_800)
+	a2.mon.Tick()
+	wan = a2.mon.WAN()
+	if wan.DailyRxBytes != 615_000 || wan.DailyTxBytes != 72_000 {
+		t.Fatalf("post-tick aggregate dual-WAN daily = %d/%d, want 615000/72000", wan.DailyRxBytes, wan.DailyTxBytes)
+	}
+	if wan.Interfaces[0].DailyRxBytes != 510_000 || wan.Interfaces[0].DailyTxBytes != 51_000 ||
+		wan.Interfaces[1].DailyRxBytes != 105_000 || wan.Interfaces[1].DailyTxBytes != 21_000 {
+		t.Fatalf("post-tick per-link interfaces = %+v", wan.Interfaces)
+	}
+}

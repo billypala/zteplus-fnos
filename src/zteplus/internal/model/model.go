@@ -400,7 +400,8 @@ type MeshNode struct {
 	MAC           string `json:"mac,omitempty"`
 	IP            string `json:"ip,omitempty"`
 	Online        bool   `json:"online"`
-	Backhaul      string `json:"backhaul,omitempty"` // "wired" | "wireless" | "unknown"
+	StockOffline  bool   `json:"stock_offline,omitempty"` // P1905 reports offline with 0 attributed clients, only LAN IP reachable
+	Backhaul      string `json:"backhaul,omitempty"`      // "wired" | "wireless" | "unknown"
 	Interface     string `json:"interface,omitempty"`
 	PortLabel     string `json:"port_label,omitempty"`
 	Band          string `json:"band,omitempty"`

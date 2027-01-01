@@ -17,6 +17,10 @@ var readSystemBootID = func() string {
 	return strings.TrimSpace(string(b))
 }
 
+var readWANCounterSource = func(m *stewards.Monitor) string {
+	return m.WANCounterSource()
+}
+
 func (a *App) isWANBridgeFallbackIface(iface string) bool {
 	iface = strings.TrimSpace(iface)
 	if iface == "" {
@@ -60,6 +64,11 @@ func (a *App) restoreWANDaily() {
 	} else {
 		restored = a.mon.RestoreDailyWAN(snap.Date, dayRx, dayTx)
 	}
+	if len(snap.WANs) > 0 {
+		if a.mon.RestoreDailyWANLinks(snap.Date, snap.WANs) {
+			restored = true
+		}
+	}
 	if restored {
 		a.log.Printf("wan daily counters restored: date=%s rx=%d tx=%d", snap.Date, dayRx, dayTx)
 	}
@@ -86,11 +95,27 @@ func (a *App) reconstructWANDay(snap stewards.WANDailySnapshot) (rx, tx uint64, 
 	}
 	curBoot := readSystemBootID()
 	differentBoot := snap.BootID != "" && curBoot != "" && snap.BootID != curBoot
-	differentIface := snap.WanIface != "" && cur.Iface != "" && snap.WanIface != cur.Iface
-	if differentBoot || differentIface {
-		// Rebooted or switched WAN interface after snapshot: current live
-		// counters started fresh in this boot/interface on the same day.
+	if differentBoot {
+		// Rebooted after snapshot: current live counters started fresh in this
+		// boot on the same day.
 		return rx + cur.RxBytesTotal, tx + cur.TxBytesTotal, true
+	}
+	curSource := readWANCounterSource(a.mon)
+	// Never diff cumulative counters across incompatible sources in the same
+	// boot (e.g. hot-upgrading from netdev ppp0 to physical switch counters,
+	// switching physical WAN port, or loading a legacy v2.4.5 snapshot without
+	// WanSource on models that already supported hardware counters).
+	legacySwitchCapable := a.hw.BoardType == "SR7410" || a.hw.BoardType == "SR7420"
+	if (snap.WanSource != "" && curSource != "" && snap.WanSource != curSource) ||
+		(snap.WanSource == "" && (strings.HasPrefix(curSource, "switch:") || (legacySwitchCapable && strings.HasPrefix(curSource, "netdev:")))) {
+		return rx, tx, false
+	}
+	differentIface := snap.WanIface != "" && cur.Iface != "" && snap.WanIface != cur.Iface
+	if differentIface {
+		// Logical WAN interface changed in the same boot: keep saved day total
+		// plus post-start deltas rather than adding another interface's entire
+		// since-boot counter.
+		return rx, tx, false
 	}
 	if cur.RxBytesTotal >= snap.WanRxAtSave {
 		rx += cur.RxBytesTotal - snap.WanRxAtSave
@@ -120,7 +145,11 @@ func (a *App) saveWANDaily() {
 	// never overwrite it with smaller post-boot counters.
 	a.restoreWANDaily()
 	date, rx, tx := a.mon.DailyWAN()
-	if rx == 0 && tx == 0 {
+	linksDate, links := a.mon.DailyWANByLink()
+	if linksDate != date {
+		links = nil
+	}
+	if rx == 0 && tx == 0 && len(links) == 0 {
 		return
 	}
 	a.wanDailyMu.Lock()
@@ -132,10 +161,12 @@ func (a *App) saveWANDaily() {
 		TxBytes: tx,
 		SavedAt: a.now().UTC().Format(time.RFC3339),
 		BootID:  readSystemBootID(),
+		WANs:    links,
 	}
 	if wan := a.mon.WAN(); !a.isWANBridgeFallbackIface(wan.Iface) && (wan.RxBytesTotal > 0 || wan.TxBytesTotal > 0) {
 		snap.WanRxAtSave, snap.WanTxAtSave = wan.RxBytesTotal, wan.TxBytesTotal
 		snap.WanIface = wan.Iface
+		snap.WanSource = readWANCounterSource(a.mon)
 	}
 	var floor int64
 	if a.store != nil {

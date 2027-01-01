@@ -441,14 +441,22 @@ func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 		t.Fatalf("explicit override = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
-	// 3. Invalid/unmapped dataplane.wan_port is ignored without corrupting ports.
+	// 3. Invalid/unmapped dataplane.wan_port is ignored while still running
+	// bridge auto-detection and ambiguous-bridge fail-closed checks.
 	ports = makePorts()
 	wan, src, ign = resolveStartupWANPort(brFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
+	if wan != "eth4" || src != "bridge" || ign != "eth7" || hwprofile.WANPortName(ports) != "eth4" {
+		t.Fatalf("ignored override with blind-mate bridge = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+	}
+	noBrFS := fakeBridgeFS{dirs: map[string][]string{}}
+	ports = makePorts()
+	wan, src, ign = resolveStartupWANPort(noBrFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
 	if wan != "eth0" || src != "ignored" || ign != "eth7" || hwprofile.WANPortName(ports) != "eth0" {
-		t.Fatalf("ignored override = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+		t.Fatalf("ignored override without bridge remap = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
-	// 3b. Declared WAN bridged in br0 with ambiguous non-bridge uplinks fails closed (unverified).
+	// 3b. Declared WAN bridged in br0 with ambiguous non-bridge uplinks fails closed (unverified),
+	// including when an invalid dataplane.wan_port override was configured.
 	ambigFS := fakeBridgeFS{dirs: map[string][]string{
 		"/sys/class/net/br0/brif": {"eth0", "eth2", "eth3", "wlan0"},
 	}}
@@ -456,6 +464,11 @@ func TestResolveStartupWANPortPrecedenceAndDiagnostics(t *testing.T) {
 	wan, src, ign = resolveStartupWANPort(ambigFS, config.DataplaneConfig{BrIface: "br0"}, ports)
 	if wan != "" || src != "unverified" || ign != "" || hwprofile.WANPortName(ports) != "" {
 		t.Fatalf("unverified bridged WAN = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
+	}
+	ports = makePorts()
+	wan, src, ign = resolveStartupWANPort(ambigFS, config.DataplaneConfig{BrIface: "br0", WanPort: "eth7"}, ports)
+	if wan != "" || src != "unverified" || ign != "eth7" || hwprofile.WANPortName(ports) != "" {
+		t.Fatalf("ignored override with ambiguous bridged WAN = (%q, %q, %q) ports=%+v", wan, src, ign, ports)
 	}
 
 	// 4. ExportDiagnostics includes ports and explicit_wan_port for blind-mate triage.

@@ -774,7 +774,11 @@ func TestClearTraffic(t *testing.T) {
 	if len(rep.Devices) != 0 || len(rep.Daily) != 0 {
 		t.Fatalf("ledger not empty after clear all: %+v %+v", rep.Devices, rep.Daily)
 	}
+	l.dirty = false
 	if got := l.ClearTraffic("all", 0); got != 0 {
 		t.Fatalf("clear on empty ledger returned %d, want 0", got)
+	}
+	if l.Dirty() {
+		t.Fatal("clearing an already-empty ledger must not dirty the snapshot")
 	}
 }

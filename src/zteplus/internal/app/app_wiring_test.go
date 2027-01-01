@@ -21,6 +21,7 @@ import (
 	"zteplus/internal/platform"
 	"zteplus/internal/rpkg"
 	"zteplus/internal/rpkghost"
+	"zteplus/internal/server"
 	"zteplus/internal/stewards"
 	"zteplus/internal/usbstore"
 )
@@ -567,14 +568,15 @@ func TestWANLinkStateAndSameIfaceLossRecovery(t *testing.T) {
 
 func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
 	cases := []struct {
-		name string
-		tier hwprofile.Tier
-		want int64
+		name         string
+		tier         hwprofile.Tier
+		wantHeadroom int64
+		wantMemFloor int64
 	}{
-		{name: "compact", tier: hwprofile.TierCompact, want: 16 << 20},
-		{name: "standard", tier: hwprofile.TierStandard, want: 48 << 20},
-		{name: "pro", tier: hwprofile.TierPro, want: 72 << 20},
-		{name: "ultra", tier: hwprofile.TierUltra, want: 96 << 20},
+		{name: "compact", tier: hwprofile.TierCompact, wantHeadroom: 4 << 20, wantMemFloor: 48 << 20},
+		{name: "standard", tier: hwprofile.TierStandard, wantHeadroom: 8 << 20, wantMemFloor: 80 << 20},
+		{name: "pro", tier: hwprofile.TierPro, wantHeadroom: 8 << 20, wantMemFloor: 128 << 20},
+		{name: "ultra", tier: hwprofile.TierUltra, wantHeadroom: 8 << 20, wantMemFloor: 192 << 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -591,8 +593,15 @@ func TestSignedHostOptionsTierExecCacheAndBuiltinApplets(t *testing.T) {
 			a.hw.Tier = tc.tier
 
 			opts := a.signedHostOptions()
-			if opts.MaxExecCacheBytes != tc.want {
-				t.Fatalf("tier %s MaxExecCacheBytes = %d, want %d", tc.tier, opts.MaxExecCacheBytes, tc.want)
+			if opts.MaxExecCacheBytes != 0 {
+				t.Fatalf("tier %s MaxExecCacheBytes = %d, want 0 (dynamic)", tc.tier, opts.MaxExecCacheBytes)
+			}
+			if opts.ExecCacheHeadroomBytes != tc.wantHeadroom || opts.ExecCacheMemFloorBytes != tc.wantMemFloor {
+				t.Fatalf("tier %s exec-cache watermarks = (headroom=%d, memFloor=%d), want (%d, %d)",
+					tc.tier, opts.ExecCacheHeadroomBytes, opts.ExecCacheMemFloorBytes, tc.wantHeadroom, tc.wantMemFloor)
+			}
+			if opts.MemAvailable == nil {
+				t.Fatalf("tier %s MemAvailable reader must be wired", tc.tier)
 			}
 			if !reflect.DeepEqual(opts.BuiltinApplets, []string{"ddns", "wg-panel"}) {
 				t.Fatalf("tier %s BuiltinApplets = %v, want [ddns wg-panel]", tc.tier, opts.BuiltinApplets)
@@ -1042,5 +1051,26 @@ func TestTrimDaemonLogFileRotatesAndResetsAppendFD(t *testing.T) {
 	// Under limit -> no-op.
 	if trimDaemonLogFile(logPath, daemonLogMaxBytes, daemonLogKeepBytes) {
 		t.Fatal("small daemon.log must not rotate")
+	}
+}
+
+func TestUpdateDeviceClearsLegacyUUCoexistWhenLeavingDirectClean(t *testing.T) {
+	a := newTestApp(t)
+	mac := "02:11:22:33:44:99"
+	direct := model.RoleDirectClean
+	uu := true
+	if _, err := a.UpdateDevice(mac, server.DevicePatch{Role: &direct, UUCoexist: &uu}); err != nil {
+		t.Fatalf("seed direct_clean + uu_coexist: %v", err)
+	}
+	adblock := model.RoleAdblockOnly
+	dev, err := a.UpdateDevice(mac, server.DevicePatch{Role: &adblock})
+	if err != nil {
+		t.Fatalf("switch back to adblock_only: %v", err)
+	}
+	if dev.Role != model.RoleAdblockOnly || dev.UUCoexist {
+		t.Fatalf("expected role=adblock_only and uu_coexist=false, got %+v", dev)
+	}
+	if got := a.Store().Get().Devices[mac]; got.Role != model.RoleAdblockOnly || got.UUCoexist {
+		t.Fatalf("persisted override still keeps legacy uu_coexist: %+v", got)
 	}
 }

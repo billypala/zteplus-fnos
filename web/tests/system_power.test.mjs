@@ -14,3 +14,13 @@ test('System page exposes confirmed service restart and router reboot modal wire
   assert.match(systemSrc, /重启路由器/)
   assert.match(systemSrc, /waitForServerAndReload/)
 })
+
+test('dialog uses fit-content height with flex-basis auto children to avoid 90dvh stretch and iOS 17 collapse', () => {
+  const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8')
+  const dialogBlock = css.match(/dialog\s*\{[^}]+\}/)?.[0] ?? ''
+  assert.match(dialogBlock, /height:\s*fit-content;/)
+  assert.doesNotMatch(dialogBlock, /height:\s*auto;/)
+  assert.match(css, /\.modal-inner\s*\{[^}]*flex:\s*1 1 auto;/)
+  assert.match(css, /\.modal-body\s*\{[^}]*flex:\s*1 1 auto;/)
+  assert.match(css, /\.modal-foot\s*\{[^}]*max-width:\s*none;[^}]*margin-inline:\s*calc\(-1 \* var\(--pad\)\);/)
+})

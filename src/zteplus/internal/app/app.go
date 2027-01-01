@@ -787,14 +787,17 @@ func resolveStartupWANPort(fs hwprofile.FSReader, dp config.DataplaneConfig, por
 		if hwprofile.ApplyWANPort(ports, port) {
 			return port, "config", ""
 		}
-		return origWAN, "ignored", port
+		ignored = port
 	}
 	if detected, ok := hwprofile.DetectBridgeWANPort(fs, dp.BrIface, ports); ok && hwprofile.ApplyWANPort(ports, detected) {
-		return detected, "bridge", ""
+		return detected, "bridge", ignored
 	}
 	if origWAN != "" && hwprofile.IsBridgeMember(fs, dp.BrIface, origWAN) {
 		hwprofile.ClearWANPort(ports)
-		return "", "unverified", ""
+		return "", "unverified", ignored
+	}
+	if ignored != "" {
+		return origWAN, "ignored", ignored
 	}
 	return origWAN, "", ""
 }
@@ -841,6 +844,9 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 		origWAN := hwprofile.WANPortName(hw.Ports)
 		silkLoaded := hwprofile.LoadPortSilk(ctx, commandRunner{}, hw.Ports, origWAN)
 		activeWAN, source, ignored := configureWANPorts(nil, cfg.Dataplane, &hw)
+		if ignored != "" {
+			a.log.Printf("dataplane: wan_port %q ignored (not a mapped switch port)", ignored)
+		}
 		switch source {
 		case "config":
 			a.log.Printf("dataplane: WAN port accounting pinned to %s", activeWAN)
@@ -852,8 +858,6 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 		case "unverified":
 			a.log.Printf("dataplane: cannot verify a unique physical WAN (declared %s, bridge %s); falling back to logical WAN counters",
 				origWAN, firstNonEmpty(strings.TrimSpace(cfg.Dataplane.BrIface), "br0"))
-		case "ignored":
-			a.log.Printf("dataplane: wan_port %q ignored (not a mapped switch port)", ignored)
 		}
 		if hw.UsesBridgePorts() || activeWAN != origWAN || source == "unverified" || silkLoaded {
 			a.hwMu.Lock()
@@ -874,6 +878,10 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 			a.devs.SetSwitchStats(a.mon.Switch)
 		}
 		if a.mon.Switch != nil {
+			if mode := a.mon.Switch.Mode(); mode != "" {
+				swWAN, _ := a.mon.Switch.Mapping()
+				a.log.Printf("dataplane: hardware switch counters active (mode=%s wan=%s)", mode, firstNonEmpty(swWAN, activeWAN))
+			}
 			go a.mon.Switch.WatchPortSpeeds(daemonCtx)
 		}
 		go a.recheckStockDevAfterBoot(daemonCtx, 30*time.Second)
@@ -900,8 +908,9 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 	}
 	// 5. Discover clients for the first telemetry sample.
 	devs, discoveredAt := a.discoverDevices()
-	// Prime the first telemetry sample immediately so /status reports WAN and
-	// estimated device rates without waiting for the background ticker.
+	// Prime dual-WAN metadata and the first telemetry sample immediately so
+	// /status reports WAN and estimated device rates before background loops.
+	a.mon.RefreshDualWAN(ctx)
 	a.mon.Tick()
 	// 5b. Restore today's WAN counters saved by a previous process on the same
 	// day, reconstructed against the WAN interface counters (which keep
@@ -951,6 +960,7 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 
 	// 7. Background loops.
 	go a.automationLoop(ctx)
+	a.mon.StartDualWANWatcher(ctx)
 	go a.monitorLoop(ctx)
 	a.wanAcctMu.Lock()
 	if !a.wanAcctClosed && a.wanAcctDone == nil {
@@ -1221,7 +1231,9 @@ func (a *App) ClearDeviceTraffic(scope string, days int) (int, error) {
 		return 0, errors.New("设备流量账本未启用")
 	}
 	cleared := a.devTraffic.ClearTraffic(scope, days)
-	a.saveDeviceTraffic(true)
+	if cleared > 0 {
+		a.saveDeviceTraffic(true)
+	}
 	a.log.Printf("device traffic: manually cleared scope=%s days=%d entries=%d", scope, days, cleared)
 	return cleared, nil
 }
@@ -3182,7 +3194,7 @@ func (a *App) SyncStockAliases(ctx context.Context) (server.StockAliasSyncResult
 			}
 			ov := savedDevs[node.MAC]
 			if ov.Role == "" {
-				ov.Role = model.RoleSmart
+				ov.Role = model.RoleAdblockOnly
 			}
 			if ov.Alias == stockName {
 				res.Unchanged++
@@ -3351,12 +3363,12 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 		return model.Device{}, "", errors.New("只能控制设备列表中的终端")
 	}
 	if !ok {
-		cur = model.Device{MAC: mac, Role: model.RoleSmart}
+		cur = model.Device{MAC: mac, Role: model.RoleAdblockOnly}
 		if norm, nErr := util.NormalizeMAC(mac); nErr == nil {
 			if saved, hasSaved := a.store.Get().Devices[norm]; hasSaved {
 				role := saved.Role
 				if role == "" {
-					role = model.RoleSmart
+					role = model.RoleAdblockOnly
 				}
 				cur = model.Device{
 					MAC:              norm,
@@ -3395,6 +3407,9 @@ func (a *App) updateDeviceLocked(mac string, patch server.DevicePatch) (model.De
 	}
 	if patch.Role != nil {
 		ov.Role = *patch.Role
+		if ov.Role != model.RoleDirectClean && patch.UUCoexist == nil {
+			ov.UUCoexist = false
+		}
 	}
 	if patch.AdblockBypass != nil {
 		ov.AdblockBypass = *patch.AdblockBypass

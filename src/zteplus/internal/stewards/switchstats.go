@@ -14,11 +14,13 @@ type portReader func(port byte) (netCounters, bool)
 
 // isVerifiedSwitchtstSHA256 gates direct /dev/switch_dev ioctl access to stock
 // /bin/switchtst binaries whose Command=56 request layout (0x4a8 B, inbytes at
-// +16, outbytes at +112) has been verified on live firmware.
+// +16, outbytes at +112) has been verified on live firmware or rootfs disassembly.
 func isVerifiedSwitchtstSHA256(sum string) bool {
 	switch sum {
 	case "4af2e149453d6759f3720e8e300c4ba50c0e0d80eabbe2a822b0744930e80a8a", // SR7420 V1.0.0.2B4.8000 / SR7410 7B4 (identical binary)
-		"c6f3949098d58cd91d185b3cc43e2fd41c009c4b713eb7c8fbc44516ef1e8fd0": // SR7420 V1.0.0.3B6.8000 / SR7410 8B4 (identical binary)
+		"c6f3949098d58cd91d185b3cc43e2fd41c009c4b713eb7c8fbc44516ef1e8fd0", // SR7420 V1.0.0.3B6.8000 / SR7410 8B4 (identical binary)
+		"cbd10e4f119991e3a6d0104e6af52753006919db9c593ce00b4ed5bd7b322d65", // SR7100 BE5100 V1.0.0.4B8.8000
+		"fabf39c2a6fd99095879224b46f449ef5c515047814ada6d4371ede90dabc0c4": // SR1010 星云 MAX V1.0.0.2B7.8000
 		return true
 	default:
 		return false
@@ -104,40 +106,84 @@ func (s *SwitchStats) hasCounters() bool {
 	return s != nil && (s.direct != nil || s.cmd != nil)
 }
 
-// verifiedSwitchBoards strictly allowlists router models whose switch port
-// numbering, 64-bit hardware byte counters, and /proc/laninfo/portspeed
-// semantics have been real-device validated. Other models stay on standard
-// /proc/net/dev counters until individually verified to avoid port mismatches,
-// 32-bit wraparound misreads, or subprocess fork storms on compact hardware.
-var verifiedSwitchBoards = map[string]bool{
-	"SR7410": true,
-	"SR7420": true,
+// Mode reports the active hardware counter acquisition mode for diagnostics.
+func (s *SwitchStats) Mode() string {
+	if s == nil {
+		return ""
+	}
+	switch {
+	case s.direct != nil && s.cache != nil:
+		return "direct+portspeed"
+	case s.direct != nil:
+		return "direct"
+	case s.cache != nil && s.cmd != nil:
+		return "portspeed+switchtst"
+	case s.bridge != nil:
+		return "bridge"
+	default:
+		return ""
+	}
 }
 
-// NewZTESwitchStats enables hardware switch stats only for real-device-verified
-// models with a usable fast counter source (either the verified read-only ioctl
-// reader or /proc/laninfo/portspeed cache). With no fast source, keep only
-// independently detected bridge roles, never a command in the sampling loops.
+// NewZTESwitchStats enables hardware switch stats on any stock ZTE router that
+// exposes an explicit WAN port mapping and a usable fast counter source (either
+// the SHA-256-verified read-only /dev/switch_dev ioctl reader or stock
+// /proc/laninfo/portspeed paired with a single startup /bin/switchtst check).
+// Fast sources are checked before spawning /bin/switchtst so unsupported hosts
+// and compact models without portspeed never fork subprocesses in sampling loops.
 func NewZTESwitchStats(hw hwprofile.Profile, cmd CommandRunner) *SwitchStats {
-	if !verifiedSwitchBoards[hw.BoardType] || !hw.ExplicitWANPort || cmd == nil {
+	var pf portFile
+	defer pf.close()
+	return newZTESwitchStats(hw, cmd, nativeSwitchReader(), &pf, hwprofile.OSReader{}, time.Now())
+}
+
+func newZTESwitchStats(hw hwprofile.Profile, cmd CommandRunner, direct portReader, ports ProcReader, bridgeFS hwprofile.FSReader, now time.Time) *SwitchStats {
+	if !hw.ExplicitWANPort || cmd == nil {
 		return nil
 	}
-	s := probeProfileSwitch(hw, cmd, nativeSwitchReader(), hwprofile.OSReader{})
-	if !s.hasCounters() {
-		return s
+	dynamic := hw.UsesBridgePorts()
+	fallback := func() *SwitchStats {
+		if dynamic {
+			return bridgeOnly(bridgeFS)
+		}
+		return nil
 	}
-	var pf portFile
-	c := new(portCache)
-	now := time.Now()
-	if c.poll(&pf, now) {
-		s.cache = c
-		if _, ok := s.cached(s.wan, now); !ok && s.direct == nil {
+	s := switchPorts(hw.SwitchProbePorts(), cmd)
+	if s == nil {
+		return fallback()
+	}
+	if dynamic {
+		s.bridge = bridgeFS
+	}
+	if direct != nil {
+		s.direct = direct
+		if _, ok := s.read(s.wan); ok {
+			// Direct /dev/switch_dev ioctl is read-only, zero-subprocess, and
+			// exact at the sampling instant. Skip /proc/laninfo/portspeed so
+			// live rates do not inherit its ~1.1-1.2 s firmware refresh beat.
+			return s
+		}
+		s.direct = nil
+	}
+	// Check /proc/laninfo/portspeed before running /bin/switchtst so hosts
+	// without a verified ioctl or usable portspeed never fork subprocesses.
+	var cache *portCache
+	if ports != nil {
+		c := new(portCache)
+		if c.poll(ports, now) {
+			s.cache = c
+			if _, ok := s.cached(s.wan, now); ok {
+				cache = c
+			}
 			s.cache = nil
 		}
 	}
-	pf.close()
-	if s.direct == nil && s.cache == nil {
-		return bridgeOnly(s.bridge)
+	if cache == nil {
+		return fallback()
+	}
+	s.cache = cache
+	if _, ok := s.read(s.wan); !ok {
+		return fallback()
 	}
 	return s
 }

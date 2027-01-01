@@ -327,6 +327,7 @@ export interface MeshNode {
   mac?: string
   ip?: string
   online: boolean
+  stock_offline?: boolean
   backhaul?: 'wired' | 'wireless' | 'unknown' | string
   interface?: string
   port_label?: string

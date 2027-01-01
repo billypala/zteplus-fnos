@@ -599,6 +599,9 @@ func parseMeshTopologyWithAliases(cfgXML, p1905XML, p1905AliasXML, lanXML string
 			for mac, ip := range probe(unconfirmed) {
 				if node, ok := nodesByMAC[mac]; ok {
 					node.Online = true
+					if clientCountByParent[mac] == 0 {
+						node.StockOffline = true
+					}
 					if ip != "" {
 						node.IP = ip
 					}
