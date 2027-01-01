@@ -390,3 +390,147 @@ ipv4     2 tcp      6 431997 ESTABLISHED src=198.51.100.7 dst=203.0.113.1 sport=
 		t.Fatalf("inbound device ledger = %+v, want rx=4500 tx=2600 (directions swapped)", d)
 	}
 }
+func TestClampWANDeltasToWANPort(t *testing.T) {
+	deltas := []stewards.WANFlowDelta{
+		{IP: "192.168.5.27", RxBytes: 6 << 20, TxBytes: 4 << 20},
+		{IP: "192.168.5.124", RxBytes: 4 << 20, TxBytes: 6 << 20},
+	}
+	if rawRx, rawTx, clamped := clampWANDeltasToWANPort(deltas, 100<<20, 100<<20); clamped || rawRx != 10<<20 || rawTx != 10<<20 {
+		t.Fatalf("no clamp expected when the sum fits the WAN port delta: raw=%d/%d clamped=%v", rawRx, rawTx, clamped)
+	}
+	if deltas[0].RxBytes != 6<<20 || deltas[1].TxBytes != 6<<20 {
+		t.Fatal("unchanged batch was mutated")
+	}
+
+	rawRx, rawTx, clamped := clampWANDeltasToWANPort(deltas, 5<<20, 5<<20)
+	if !clamped || rawRx != 10<<20 || rawTx != 10<<20 {
+		t.Fatalf("expected clamp with pre-scale totals 10MiB/10MiB, got raw=%d/%d clamped=%v", rawRx, rawTx, clamped)
+	}
+	var sumRx, sumTx uint64
+	for _, d := range deltas {
+		sumRx += d.RxBytes
+		sumTx += d.TxBytes
+	}
+	if sumRx > 5<<20 || sumTx > 5<<20 {
+		t.Fatalf("scaled sums exceed WAN port delta: rx %d tx %d", sumRx, sumTx)
+	}
+	if deltas[0].RxBytes != 3<<20 || deltas[0].TxBytes != 2<<20 {
+		t.Fatalf("proportional scaling mismatch: %+v", deltas[0])
+	}
+
+	// Asymmetric clamp: an upload spike or zero wanTx must not touch legitimate RxBytes.
+	asym := []stewards.WANFlowDelta{
+		{IP: "192.168.5.27", RxBytes: 50 << 20, TxBytes: 1000},
+	}
+	if _, _, clamped := clampWANDeltasToWANPort(asym, 50<<20, 0); !clamped {
+		t.Fatal("expected asymmetric tx clamp")
+	}
+	if asym[0].RxBytes != 50<<20 || asym[0].TxBytes != 0 {
+		t.Fatalf("asymmetric clamp corrupted rx: %+v", asym[0])
+	}
+
+	zeroed := []stewards.WANFlowDelta{{IP: "192.168.5.27", RxBytes: 1, TxBytes: 2}}
+	if _, _, clamped := clampWANDeltasToWANPort(zeroed, 0, 0); !clamped || zeroed[0].RxBytes != 0 || zeroed[0].TxBytes != 0 {
+		t.Fatal("zero WAN delta must zero all attributed bytes")
+	}
+
+	zeroBatch := []stewards.WANFlowDelta{{IP: "192.168.5.27", RxBytes: 0, TxBytes: 0}}
+	if _, _, clamped := clampWANDeltasToWANPort(zeroBatch, 0, 0); clamped {
+		t.Fatal("all-zero batch against zero WAN delta must not report clamp")
+	}
+
+	empty := []stewards.WANFlowDelta{}
+	if _, _, clamped := clampWANDeltasToWANPort(empty, 100<<20, 100<<20); clamped {
+		t.Fatal("empty batch must be a no-op")
+	}
+}
+
+type wanTestProcReader struct {
+	netDev string
+}
+
+func (r *wanTestProcReader) ReadFile(path string) ([]byte, error) {
+	if path == "/proc/net/dev" {
+		return []byte(r.netDev), nil
+	}
+	return nil, os.ErrNotExist
+}
+
+func TestWANPortDeltaSinceLastTickResetsAndStaleSamples(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	pr := &wanTestProcReader{
+		netDev: "Inter-|   Receive\n face |bytes\n ppp0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0\n",
+	}
+	a := &App{
+		mon: stewards.NewMonitor(pr, "", func() time.Time { return now }, nil),
+	}
+
+	// First tick only primes the baseline.
+	a.mon.Tick()
+	if _, _, ok := a.wanPortDeltaSinceLastTick(now); ok {
+		t.Fatal("first call must only prime baseline")
+	}
+
+	// Un-refreshed monitor sample (same UpdatedAt) must not produce a zero delta.
+	if _, _, ok := a.wanPortDeltaSinceLastTick(now.Add(5 * time.Second)); ok {
+		t.Fatal("un-refreshed monitor sample must be skipped")
+	}
+
+	// Normal monotonic advance returns the exact delta.
+	now = now.Add(5 * time.Second)
+	pr.netDev = "Inter-|   Receive\n face |bytes\n ppp0: 6000 0 0 0 0 0 0 0 9000 0 0 0 0 0 0 0\n"
+	a.mon.Tick()
+	rx, tx, ok := a.wanPortDeltaSinceLastTick(now)
+	if !ok || rx != 5000 || tx != 7000 {
+		t.Fatalf("normal delta = %d/%d ok=%v, want 5000/7000 true", rx, tx, ok)
+	}
+
+	// Counter reset (PPPoE reconnect) must skip clamping instead of returning 0/0 true.
+	now = now.Add(5 * time.Second)
+	pr.netDev = "Inter-|   Receive\n face |bytes\n ppp0: 500 0 0 0 0 0 0 0 800 0 0 0 0 0 0 0\n"
+	a.mon.Tick()
+	if _, _, ok := a.wanPortDeltaSinceLastTick(now); ok {
+		t.Fatal("counter reset must return ok=false")
+	}
+
+	// Next tick after reset resumes cleanly from the new baseline.
+	now = now.Add(5 * time.Second)
+	pr.netDev = "Inter-|   Receive\n face |bytes\n ppp0: 1500 0 0 0 0 0 0 0 2800 0 0 0 0 0 0 0\n"
+	a.mon.Tick()
+	rx, tx, ok = a.wanPortDeltaSinceLastTick(now)
+	if !ok || rx != 1000 || tx != 2000 {
+		t.Fatalf("post-reset delta = %d/%d ok=%v, want 1000/2000 true", rx, tx, ok)
+	}
+
+	// Interface switch must skip clamping instead of subtracting mismatched counters.
+	now = now.Add(5 * time.Second)
+	pr.netDev = "Inter-|   Receive\n face |bytes\n eth0: 99999 0 0 0 0 0 0 0 88888 0 0 0 0 0 0 0\n"
+	a.mon.Tick()
+	if _, _, ok := a.wanPortDeltaSinceLastTick(now); ok {
+		t.Fatal("interface switch must return ok=false")
+	}
+
+	// Stale monitor resets wanWANSeen so recovery re-primes cleanly.
+	if _, _, ok := a.wanPortDeltaSinceLastTick(now.Add(wanMonitorStaleLimit + time.Second)); ok {
+		t.Fatal("stale monitor must return ok=false")
+	}
+	if a.wanWANSeen {
+		t.Fatal("stale monitor must reset wanWANSeen")
+	}
+
+	// 2s monitor vs 5s conntrack beat: a 4s monitor delta observed across a 5s
+	// conntrack scan is pro-rated by 5/4 so steady downloads aren't under-counted.
+	base := time.Date(2027, 1, 1, 11, 0, 0, 0, time.UTC)
+	now = base
+	pr.netDev = "Inter-|   Receive\n face |bytes\n ppp0: 100000 0 0 0 0 0 0 0 200000 0 0 0 0 0 0 0\n"
+	a.mon.Tick()
+	_, _, _ = a.wanPortDeltaSinceLastTick(base)
+	// Monitor advances 4s (+40 MiB rx / +8 MiB tx) while scan runs at t+5s.
+	now = base.Add(4 * time.Second)
+	pr.netDev = fmt.Sprintf("Inter-|   Receive\n face |bytes\n ppp0: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n", 100000+(40<<20), 200000+(8<<20))
+	a.mon.Tick()
+	rx, tx, ok = a.wanPortDeltaSinceLastTick(base.Add(5 * time.Second))
+	if !ok || rx != 50<<20 || tx != 10<<20 {
+		t.Fatalf("beat-pro-rated delta = %d/%d ok=%v, want 50MiB/10MiB true", rx, tx, ok)
+	}
+}

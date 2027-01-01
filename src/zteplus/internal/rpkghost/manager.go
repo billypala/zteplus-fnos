@@ -481,6 +481,17 @@ func (m *Manager) IsVolumeEjecting(volID string) bool {
 	return m.ejectingVolumes[volID]
 }
 
+func (m *Manager) usbDataDirStillValidLocked(p *managedPlugin, mnt, vid string, ro, present bool) bool {
+	if p == nil || p.usbDataVolID == "" || p.usbDataDir == "" {
+		return true
+	}
+	if !present || ro || mnt == "" || vid == "" || vid != p.usbDataVolID {
+		return false
+	}
+	expected := filepath.Join(filepath.Clean(mnt), "plugin-data", p.rec.ID)
+	return filepath.Clean(p.usbDataDir) == expected
+}
+
 func (m *Manager) pluginActiveDepUsesUSBVolumeLocked(p *managedPlugin, volID, mountPoint string) bool {
 	if p == nil || (p.proc == nil && p.startDone == nil) {
 		return false
@@ -2984,7 +2995,8 @@ func (m *Manager) startLocked(ctx context.Context, p *managedPlugin) error {
 			return fmt.Errorf("插件监听端口不可用: %w", err)
 		}
 	}
-	rp, err := startProcessEntry(p.rec.Manifest, entryPath, vars, p.logs, m.o.DisableCgroup)
+	poolCeilingMB := hostPluginMemoryCeilingMB(m.o.HWTier, m.o.HostRAMMB)
+	rp, err := startProcessEntry(p.rec.Manifest, entryPath, vars, p.logs, poolCeilingMB, m.o.DisableCgroup)
 	if err != nil {
 		if p.notifyToken != "" {
 			m.notify.revoke(p.notifyToken)
@@ -3977,7 +3989,8 @@ func (m *Manager) Tick(ctx context.Context) {
 			if !known {
 				continue
 			}
-			usbOK := present && !ro && mnt != "" && vid != "" && vid == depVolID
+			usbOK := present && !ro && mnt != "" && vid != "" && vid == depVolID &&
+				m.usbDataDirStillValidLocked(p, mnt, vid, ro, present)
 			if !usbOK {
 				if p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting" || p.state == "backoff" {
 					_ = m.stopLocked(ctx, p)
@@ -4048,6 +4061,31 @@ func (m *Manager) Tick(ctx context.Context) {
 					m.publishLocked()
 				}(id, p, depVolID)
 				continue
+			}
+		}
+		if !isUSBRecord(p.rec) && depVolID == "" && p.usbDataVolID != "" && p.usbDataDir != "" &&
+			(p.proc != nil || p.startDone != nil || p.state == "running" || p.state == "starting") {
+			mnt, vid, _, ro, present, known := m.probeUSBVolumeLocked(false)
+			if known && !m.usbDataDirStillValidLocked(p, mnt, vid, ro, present) {
+				if err := m.stopLocked(ctx, p); err != nil {
+					if m.plugins[id] != p {
+						continue
+					}
+					p.lastErr = "USB 异常断开，停止插件失败，稍后重试: " + err.Error()
+					p.etag = newNonce()
+					changed = true
+					continue
+				}
+				if m.plugins[id] != p {
+					continue
+				}
+				p.crashes = nil
+				p.retryAt = time.Time{}
+				p.state = "usb_detached"
+				p.lastErr = ""
+				p.etag = newNonce()
+				changed = true
+				m.emitEvent("plugin.usb_detached", "success")
 			}
 		}
 		if p.state == "usb_detached" && !isUSBRecord(p.rec) && depVolID == "" {

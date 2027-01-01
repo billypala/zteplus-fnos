@@ -6,14 +6,15 @@ import {
   ArrowUp,
   Box,
   Cable,
-  Clock3,
   ChevronRight,
+  Clock3,
   Cpu,
   Download,
   HardDrive,
   MemoryStick,
   Network,
   Router,
+  Trash2,
   TrendingUp,
 } from 'lucide-preact'
 import { api, exportFile, useRemote } from './api'
@@ -55,6 +56,7 @@ import {
   Button,
   bytes,
   Card,
+  Confirm,
   count,
   Failure,
   Link,
@@ -1007,6 +1009,8 @@ function DeviceTrafficCard() {
   const [sortBy, setSortBy] = useState<DeviceTrafficSort>('up')
   const [togglingMac, setTogglingMac] = useState('')
   const [togglingWAN, setTogglingWAN] = useState(false)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearScope, setClearScope] = useState<'wan' | 'all'>('wan')
   const source = useRemote<DeviceTrafficReport>(`/traffic/devices?days=${days}`, 30000)
   const exportAction = useAction()
   const { notify } = useConsole()
@@ -1138,6 +1142,9 @@ function DeviceTrafficCard() {
           >
             JSON
           </Button>
+          <Button kind="ghost" icon={<Trash2 />} disabled={!items.length} onClick={() => setConfirmClear(true)}>
+            清空
+          </Button>
         </div>
       }
     >
@@ -1263,14 +1270,36 @@ function DeviceTrafficCard() {
       <small class="muted">
         {wanMode ? (
           <>
-            外网下载/上传来自系统逐连接字节统计（nf_conntrack，5 秒采样，估算级，与上方 WAN 总量可能存在少量偏差）；内网流量 ≈ 设备总量 − 外网；本地滚动保留 {report?.retention_days ?? 30} 天，按天低频落盘。
+            外网下载/上传来自系统逐连接字节统计（nf_conntrack，5 秒采样，估算级，与上方 WAN 总量可能存在少量偏差）；内网流量 ≈ 设备总量 − 外网；本地滚动保留 {report?.retention_days ?? 30} 天，按天自动保存。
           </>
         ) : (
           <>
-            按 MAC 跨 Wi-Fi 重连持续累计，数据基于无线驱动与单设备有线口计数（含局域网互传；需要区分外网与内网时，可打开右上角「外网流量拆分」；NAS 等常驻上传设备可点「忽略」或在设备详情中关闭提示）；本地滚动保留 {report?.retention_days ?? 30} 天，按天低频落盘。
+            按 MAC 跨 Wi-Fi 重连持续累计，数据基于无线驱动与单设备有线口计数（含局域网互传；需要区分外网与内网时，可打开右上角「外网流量拆分」；NAS 等常驻上传设备可点「忽略」或在设备详情中关闭提示）；本地滚动保留 {report?.retention_days ?? 30} 天，按天自动保存。
           </>
         )}
       </small>
+      {confirmClear && (
+        <Confirm
+          title="清空按设备累计流量"
+          danger
+          close={() => setConfirmClear(false)}
+          task={async () => {
+            await api('/traffic/devices/clear', 'POST', { scope: clearScope, days: 0 })
+            await source.reload()
+          }}
+          success={clearScope === 'wan' ? '已清空外网拆分口径的累计数据' : '已清空全部按设备累计流量'}
+        >
+          <p>手动清空本地滚动窗口（最长 {report?.retention_days ?? 30} 天）内的按设备累计流量，用于计数异常或误统计后重新开始；不影响路由器设置，不可撤销。</p>
+          <div class="wan-pills" role="group" aria-label="清空范围">
+            <button type="button" class="wan-pill" aria-pressed={clearScope === 'wan'} onClick={() => setClearScope('wan')}>
+              仅外网拆分口径（保留总流量）
+            </button>
+            <button type="button" class="wan-pill" aria-pressed={clearScope === 'all'} onClick={() => setClearScope('all')}>
+              全部累计（含总流量）
+            </button>
+          </div>
+        </Confirm>
+      )}
     </Card>
   )
 }

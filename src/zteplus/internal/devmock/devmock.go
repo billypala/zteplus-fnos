@@ -304,6 +304,18 @@ func (b *Backend) MarkDeviceTrafficExported() {
 	b.devTraffic.MarkExported(b.now())
 }
 
+// ClearDeviceTraffic manually clears the mock traffic ledger, mirroring the
+// production backend's clear endpoint for the dev console.
+func (b *Backend) ClearDeviceTraffic(scope string, days int) (int, error) {
+	if scope != "wan" && scope != "all" {
+		return 0, errors.New("scope 仅支持 wan（仅外网拆分）或 all（全部累计）")
+	}
+	if days < 0 || days > 30 {
+		return 0, errors.New("days 取值 0（全部保留天数）或 1..30")
+	}
+	return b.devTraffic.ClearTraffic(scope, days), nil
+}
+
 func (b *Backend) buildHistory(now time.Time) {
 	start := util.MinuteFloor(now).Add(-1440 * time.Minute)
 	for i := 0; i < 1440; i++ {

@@ -390,3 +390,230 @@ func TestPatchLegacyPluginStartWrapper(t *testing.T) {
 		}
 	})
 }
+
+func TestPatchLegacyInitTmpfsScript(t *testing.T) {
+	legacyV2 := `#!/bin/sh
+set -u
+BB=/lxc/lxclower/bin/busybox
+APP_DIR="${ZTEPLUS_APP_DIR:-/Plugin/apps/zteplus}"
+PKG_DIR="${ZTEPLUS_PKG_DIR:-/Plugin/zteplus}"
+RUN_DIR="${ZTEPLUS_RUN_DIR:-/var/run/zteplus}"
+TMPFS_SIZE="${ZTEPLUS_TMPFS_SIZE:-}"
+BOARDTYPE_FILE="${ZTEPLUS_BOARDTYPE_FILE:-/proc/capability/boardtype}"
+MEMINFO_FILE="${ZTEPLUS_MEMINFO_FILE:-/proc/meminfo}"
+detect_tmpfs_size() {
+  TOTAL_RAM_MB=0
+  if [ "$TOTAL_RAM_MB" -gt 0 ]; then
+    if [ "$TOTAL_RAM_MB" -le 320 ]; then
+      echo "32m"
+    elif [ "$TOTAL_RAM_MB" -ge 768 ]; then
+      echo "96m"
+    else
+      echo "64m"
+    fi
+    return 0
+  fi
+  if [ -r "$MEMINFO_FILE" ]; then
+    MEM_KB=$($BB awk '/^MemTotal:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null || echo 0)
+    if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -lt 307200 ]; then
+      echo "32m"
+      return 0
+    elif [ "$MEM_KB" -ge 614400 ]; then
+      echo "96m"
+      return 0
+    fi
+  fi
+  echo "64m"
+}
+$BB mount -t tmpfs -o size="$TMPFS_SIZE" tmpfs "$RUN_DIR"
+`
+
+	legacyV1 := `#!/bin/sh
+set -u
+BB="${ZTEPLUS_BUSYBOX:-/lxc/lxclower/bin/busybox}"
+APP_DIR="${ZTEPLUS_APP_DIR:-/Plugin/apps/zteplus}"
+PKG_DIR="${ZTEPLUS_PKG_DIR:-/Plugin/zteplus}"
+RUN_DIR="${ZTEPLUS_RUN_DIR:-/var/run/zteplus}"
+TMPFS_SIZE="${ZTEPLUS_TMPFS_SIZE:-64m}"
+$BB mount -t tmpfs -o size="$TMPFS_SIZE" tmpfs "$RUN_DIR"
+`
+
+	alwaysEnough := func(string) (int64, error) { return 8 << 20, nil }
+
+	for name, src := range map[string]string{"v2_detect_64m_96m": legacyV2, "v1_hardcoded_64m": legacyV1} {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "init.sh")
+			if err := os.WriteFile(p, []byte(src), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			patched, err := PatchLegacyInitTmpfsScript(p, defaultDevHealFloorBytes, alwaysEnough)
+			if err != nil || !patched {
+				t.Fatalf("first patch = (%v, %v), want (true, nil)", patched, err)
+			}
+			gotBytes, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(gotBytes)
+			if !strings.Contains(got, `echo "128m"`) || !strings.Contains(got, `echo "96m"`) || strings.Contains(got, `echo "64m"`) {
+				t.Fatalf("patched %s unexpected tmpfs ceilings:\n%s", name, got)
+			}
+			cmd := exec.Command("/bin/sh", "-n")
+			cmd.Stdin = strings.NewReader(got)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("patched %s failed /bin/sh -n: %v\n%s", name, err, string(out))
+			}
+			// Idempotent second run must perform zero writes.
+			patched2, err := PatchLegacyInitTmpfsScript(p, defaultDevHealFloorBytes, alwaysEnough)
+			if err != nil || patched2 {
+				t.Fatalf("second patch = (%v, %v), want (false, nil)", patched2, err)
+			}
+		})
+	}
+
+	t.Run("rejects_insufficient_flash_headroom", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "init.sh")
+		if err := os.WriteFile(p, []byte(legacyV1), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lowSpace := func(string) (int64, error) { return defaultDevHealFloorBytes - 1, nil }
+		patched, err := PatchLegacyInitTmpfsScript(p, defaultDevHealFloorBytes, lowSpace)
+		if err == nil || patched {
+			t.Fatalf("expected headroom error, got patched=%v err=%v", patched, err)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != legacyV1 {
+			t.Fatal("init.sh modified despite insufficient flash headroom")
+		}
+	})
+
+	t.Run("ignores_symlink_and_custom_script", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real.sh")
+		link := filepath.Join(dir, "init.sh")
+		if err := os.WriteFile(realFile, []byte(legacyV1), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realFile, link); err != nil {
+			t.Fatal(err)
+		}
+		patched, err := PatchLegacyInitTmpfsScript(link, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || patched {
+			t.Fatalf("symlink should be ignored: patched=%v err=%v", patched, err)
+		}
+		custom := filepath.Join(dir, "custom.sh")
+		if err := os.WriteFile(custom, []byte("#!/bin/sh\nTMPFS_SIZE=64m\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		patched, err = PatchLegacyInitTmpfsScript(custom, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || patched {
+			t.Fatalf("custom script should be untouched: patched=%v err=%v", patched, err)
+		}
+	})
+}
+
+func TestPatchLegacySSHStartWrapper(t *testing.T) {
+	legacyWrapper := "#!/bin/sh\nexport PATH=/sbin:/bin:/usr/sbin:/usr/bin\nexec /bin/sh /Plugin/ssh32/start.sh\n"
+	legacySSH := `#!/bin/sh
+BASE=/Plugin/ssh32
+WAIT=0
+while [ "$WAIT" -lt 60 ]; do
+    sleep 1
+done
+"$BASE/dropbear" -p 192.168.5.1:22
+`
+	modernSSH := `#!/bin/sh
+BASE=/Plugin/ssh32
+if [ "$1" = "--wait-lan" ]; then
+    exit 0
+fi
+"$BASE/dropbear" -p 192.168.5.1:22
+`
+	alwaysEnough := func(string) (int64, error) { return 8 << 20, nil }
+
+	t.Run("patches_pre_v237_and_detaches_nonblocking", func(t *testing.T) {
+		dir := t.TempDir()
+		wrap := filepath.Join(dir, "apps-start.sh")
+		sshScript := filepath.Join(dir, "ssh-start.sh")
+		if err := os.WriteFile(wrap, []byte(legacyWrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sshScript, []byte(legacySSH), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		patched, err := PatchLegacySSHStartWrapper(wrap, sshScript, defaultDevHealFloorBytes, alwaysEnough)
+		if err != nil || !patched {
+			t.Fatalf("first patch = (%v, %v), want (true, nil)", patched, err)
+		}
+		gotBytes, err := os.ReadFile(wrap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		if strings.Contains(got, "exec /bin/sh /Plugin/ssh32/start.sh") || !strings.Contains(got, "\nexit 0\n") {
+			t.Fatalf("unexpected patched wrapper:\n%s", got)
+		}
+		cmd := exec.Command("/bin/sh", "-n")
+		cmd.Stdin = strings.NewReader(got)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("patched wrapper failed /bin/sh -n: %v\n%s", err, string(out))
+		}
+		// Verify detached execution returns immediately while child stays alive.
+		pidFile := filepath.Join(dir, "ssh.pid")
+		fakeSSH := filepath.Join(dir, "fake-ssh.sh")
+		if err := os.WriteFile(fakeSSH, []byte("echo $$ > "+pidFile+"\nsleep 30\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runScript := strings.ReplaceAll(got, "/Plugin/ssh32/start.sh", fakeSSH)
+		start := time.Now()
+		if out, err := exec.Command("/bin/sh", "-c", runScript).CombinedOutput(); err != nil || len(out) != 0 {
+			t.Fatalf("wrapper run failed: out=%q err=%v", string(out), err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("patched SSH wrapper blocked caller for %v", elapsed)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			if raw, err := os.ReadFile(pidFile); err == nil {
+				if n, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && n > 0 {
+					t.Cleanup(func() {
+						if p, err := os.FindProcess(n); err == nil {
+							_ = p.Kill()
+						}
+					})
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("detached ssh start script did not launch")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Second run must be an idempotent no-op.
+		if patched2, err := PatchLegacySSHStartWrapper(wrap, sshScript, defaultDevHealFloorBytes, alwaysEnough); err != nil || patched2 {
+			t.Fatalf("second patch = (%v, %v), want (false, nil)", patched2, err)
+		}
+	})
+
+	t.Run("skips_modern_v237_and_low_flash", func(t *testing.T) {
+		dir := t.TempDir()
+		wrap := filepath.Join(dir, "apps-start.sh")
+		sshScript := filepath.Join(dir, "ssh-start.sh")
+		if err := os.WriteFile(wrap, []byte(legacyWrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sshScript, []byte(modernSSH), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if patched, err := PatchLegacySSHStartWrapper(wrap, sshScript, defaultDevHealFloorBytes, alwaysEnough); err != nil || patched {
+			t.Fatalf("modern v2.3.7+ ssh script must not be patched: (%v, %v)", patched, err)
+		}
+		if err := os.WriteFile(sshScript, []byte(legacySSH), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lowSpace := func(string) (int64, error) { return defaultDevHealFloorBytes - 1, nil }
+		if patched, err := PatchLegacySSHStartWrapper(wrap, sshScript, defaultDevHealFloorBytes, lowSpace); err == nil || patched {
+			t.Fatalf("low flash must reject patch: (%v, %v)", patched, err)
+		}
+	})
+}

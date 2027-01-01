@@ -3527,3 +3527,138 @@ func TestUSBExecCachePressureEvictsStoppedAndFormatsErrors(t *testing.T) {
 		t.Fatalf("tmpfs-limited error should blame tmpfs instead of flash, got: %v", err)
 	}
 }
+
+func TestTickStopsAndRecoversFlashPluginOnUnexpectedUSBDropReadOnlyAndRemount(t *testing.T) {
+	mntA := t.TempDir()
+	mntB := t.TempDir()
+	const volID = "78787878787878787878787878787878"
+	writeTestVolumeMarker(t, mntA, volID)
+	writeTestVolumeMarker(t, mntB, volID)
+
+	var probeMu sync.Mutex
+	curMnt := mntA
+	curVol := volID
+	curRO := false
+	curPresent := true
+
+	m, err := New(Options{
+		Root:    t.TempDir(),
+		Runtime: t.TempDir(),
+		LANIP:   netip.MustParseAddr("127.0.0.1"),
+		USBVolumeProbe: func(bool) (string, string, bool, bool, bool, bool) {
+			probeMu.Lock()
+			defer probeMu.Unlock()
+			return curMnt, curVol, true, curRO, curPresent, true
+		},
+		USBFree:       func(string) (int64, error) { return 256 << 20, nil },
+		DisableCgroup: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = m.StopAll(context.Background())
+		_ = m.Close()
+	}()
+
+	pkg := packTestPluginWithFiles(t, rpkg.Manifest{
+		Format:   1,
+		ID:       "flash-usb-data",
+		Requires: &rpkg.Requirements{Storage: rpkg.StorageUSBPreferred},
+		Name:     "Flash USB Data",
+		Version:  "1.0.0",
+		Arch:     rpkg.ArchAny,
+		Kind:     rpkg.KindService,
+		Entry:    "bin/run.sh",
+	}, map[string]string{
+		"bin/run.sh": "#!/bin/sh\nprintf '%s' \"$RPKG_USB_DATA_DIR\" > \"$RPKG_DATA_DIR/last-usb-dir\"\nexec sleep 30\n",
+	}, false)
+	if _, err := m.Install(t.Context(), bytes.NewReader(pkg), int64(len(pkg)), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Start(t.Context(), "flash-usb-data"); err != nil {
+		t.Fatal(err)
+	}
+
+	markerFile := filepath.Join(m.dataDir("flash-usb-data"), "last-usb-dir")
+	wantDirA := filepath.Join(mntA, "plugin-data", "flash-usb-data")
+	waitForCondition(t, 2*time.Second, "initial RPKG_USB_DATA_DIR written (mntA)", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirA
+	})
+
+	// 1. Volume remounts at a new path (mntB) with the same volume ID:
+	// Tick must stop the stale-path process and restart it onto mntB.
+	probeMu.Lock()
+	curMnt = mntB
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	wantDirB := filepath.Join(mntB, "plugin-data", "flash-usb-data")
+	waitForCondition(t, 3*time.Second, "restarted onto remounted path (mntB)", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirB
+	})
+
+	// 2. Volume turns read-only: Tick must stop it and recover cleanly without RPKG_USB_DATA_DIR.
+	probeMu.Lock()
+	curRO = true
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	waitForCondition(t, 3*time.Second, "recovered without RPKG_USB_DATA_DIR after RO", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		it, ok := findItem(t, m, "flash-usb-data")
+		return rerr == nil && string(b) == "" && ok && it.Running
+	})
+
+	// 3. Reattach writable mntA, restart onto mntA, then simulate unexpected physical unplug.
+	probeMu.Lock()
+	curMnt, curRO, curPresent = mntA, false, true
+	probeMu.Unlock()
+	if _, err := m.Restart(t.Context(), "flash-usb-data"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, "re-bound to mntA", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		return rerr == nil && string(b) == wantDirA
+	})
+	probeMu.Lock()
+	curMnt, curVol, curPresent = "", "", false
+	probeMu.Unlock()
+	m.Tick(t.Context())
+	waitForCondition(t, 3*time.Second, "recovered without RPKG_USB_DATA_DIR after unexpected unplug", func() bool {
+		b, rerr := os.ReadFile(markerFile)
+		it, ok := findItem(t, m, "flash-usb-data")
+		return rerr == nil && string(b) == "" && ok && it.Running
+	})
+}
+
+func TestHostPluginMemoryCeilingAndClamp(t *testing.T) {
+	cases := []struct {
+		tier     string
+		ramMB    int
+		declared int
+		wantPool int
+		wantEff  int
+	}{
+		{"compact", 256, 512, 64, 64},
+		{"compact", 256, 32, 64, 32},
+		{"standard", 512, 512, 160, 160},
+		{"standard", 512, 128, 160, 128},
+		{"standard", 512, 0, 160, 32},
+		{"pro", 1024, 512, 384, 384},
+		{"pro", 1024, 256, 384, 256},
+		{"ultra", 2048, 512, 512, 512},
+		{"compact", 0, 256, 64, 64},
+		{"standard", 0, 256, 160, 160},
+	}
+	for _, tc := range cases {
+		pool := hostPluginMemoryCeilingMB(tc.tier, tc.ramMB)
+		if pool != tc.wantPool {
+			t.Errorf("hostPluginMemoryCeilingMB(%q, %d) = %d, want %d", tc.tier, tc.ramMB, pool, tc.wantPool)
+		}
+		eff := clampPluginMemoryMB(tc.declared, pool)
+		if eff != tc.wantEff {
+			t.Errorf("clampPluginMemoryMB(%d, %d) = %d, want %d", tc.declared, pool, eff, tc.wantEff)
+		}
+	}
+}

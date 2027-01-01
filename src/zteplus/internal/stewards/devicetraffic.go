@@ -125,6 +125,7 @@ type DeviceTrafficLedger struct {
 	days            map[string]map[string]*DeviceDayTraffic
 	lastDirect      map[string]time.Time
 	lastCounter     map[string]deviceCounterBaseline
+	pendingWAN      map[string]wanPendingDelta
 	lastExportedAt  time.Time
 	currentDay      string
 	lastObservedDay string
@@ -235,6 +236,9 @@ func (l *DeviceTrafficLedger) recordWANDeltaLocked(mac string, rxDelta, txDelta 
 	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
 	l.currentDay = dayKey
 	l.lastObservedDay = dayKey
+	if rolled {
+		l.pendingWAN = nil
+	}
 
 	bucket := l.days[dayKey]
 	if bucket == nil {
@@ -257,6 +261,183 @@ func (l *DeviceTrafficLedger) recordWANDeltaLocked(mac string, rxDelta, txDelta 
 		trimDayBucket(bucket, l.maxMACsPerDay)
 	}
 	return rolled
+}
+
+const (
+	// wanClampSlackBytes is the per-device in-flight allowance: cumulative
+	// per-day WAN credit may lead the device's cumulative total ledger by at
+	// most this many bytes, because the total ledger (laninfo/wifi/port
+	// counters) can lag WAN ticks by up to a few sampling intervals.
+	wanClampSlackBytes uint64 = 8 << 20 // 8 MiB
+	// wanPendingTTL drops parked WAN deltas older than this. A real backlog
+	// older than the TTL is indistinguishable from garbage (FFE teardown
+	// writeback amplification can credit hundreds of MiB per tick) and is
+	// discarded instead of being credited later.
+	wanPendingTTL = time.Hour
+	// wanPendingCapBytes bounds the parked backlog per MAC per direction.
+	// Holding this value costs only two uint64 fields (no buffer allocation),
+	// and when nobody is viewing the console deviceLoop polls total counters
+	// every 20 s (LaninfoDev up to 60 s), so a legitimate 1-2.5 Gbps download
+	// can legitimately accumulate several GiB before total counters catch up.
+	wanPendingCapBytes uint64 = 4 << 30 // 4 GiB
+)
+
+type wanPendingDelta struct {
+	rx uint64
+	tx uint64
+	at time.Time
+}
+
+// wanHeadroom returns the remaining bytes a device may be credited for one
+// direction before reaching total + wanClampSlackBytes. Saturates instead of
+// overflowing.
+func wanHeadroom(total, credited uint64) uint64 {
+	limit := total + wanClampSlackBytes
+	if limit < total {
+		limit = ^uint64(0)
+	}
+	if credited >= limit {
+		return 0
+	}
+	return limit - credited
+}
+
+func minUint64(a, b uint64) uint64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func addUint64Sat(a, b uint64) uint64 {
+	if b > ^uint64(0)-a {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
+// drainPendingWANLocked credits any non-expired parked WAN backlog for mac
+// once the device's total ledger has grown enough headroom. Expired entries
+// are discarded.
+func (l *DeviceTrafficLedger) drainPendingWANLocked(mac string, entry *DeviceDayTraffic, at time.Time) {
+	if len(l.pendingWAN) == 0 {
+		return
+	}
+	p, ok := l.pendingWAN[mac]
+	if !ok {
+		return
+	}
+	if at.Sub(p.at) > wanPendingTTL {
+		delete(l.pendingWAN, mac)
+		return
+	}
+	creditRx := minUint64(p.rx, wanHeadroom(entry.RxBytes, entry.WANRxBytes))
+	creditTx := minUint64(p.tx, wanHeadroom(entry.TxBytes, entry.WANTxBytes))
+	if creditRx == 0 && creditTx == 0 {
+		return
+	}
+	entry.WANRxBytes += creditRx
+	entry.WANTxBytes += creditTx
+	entry.LastSeen = at.Unix()
+	l.dirty = true
+	l.gen++
+	p.rx -= creditRx
+	p.tx -= creditTx
+	if p.rx == 0 && p.tx == 0 {
+		delete(l.pendingWAN, mac)
+	} else {
+		l.pendingWAN[mac] = p
+	}
+}
+
+// ClampWANDelta credits a conntrack-derived WAN delta while enforcing the
+// physical invariant that a device's cumulative WAN bytes can never exceed its
+// cumulative total bytes (LAN + WAN) for the same day plus the in-flight
+// slack. On platforms where FFE teardown writeback amplifies conntrack
+// counters, raw deltas can exceed everything that actually crossed the WAN
+// port; clamping at ingestion bounds the error to the device's own total
+// instead of inventing traffic. Excess is parked per MAC and credited once the
+// total ledger catches up; parked deltas expire after wanPendingTTL. Returns
+// the credited bytes and whether the calendar day rolled over.
+func (l *DeviceTrafficLedger) ClampWANDelta(mac string, rxDelta, txDelta uint64, at time.Time) (uint64, uint64, bool) {
+	if l == nil || (rxDelta == 0 && txDelta == 0) {
+		return 0, 0, false
+	}
+	norm, err := util.NormalizeMAC(mac)
+	if err != nil || norm == "" {
+		return 0, 0, false
+	}
+	if at.IsZero() {
+		at = l.now()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.isClockSuspectLocked() {
+		return 0, 0, false
+	}
+	dayKey := at.Format("2006-01-02")
+	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
+	l.currentDay = dayKey
+	l.lastObservedDay = dayKey
+	if rolled {
+		// Day buckets reset, so parked deltas belong to the old day.
+		l.pendingWAN = nil
+	}
+	for k, p := range l.pendingWAN {
+		if at.Sub(p.at) > wanPendingTTL {
+			delete(l.pendingWAN, k)
+		}
+	}
+	bucket := l.days[dayKey]
+	if bucket == nil {
+		bucket = make(map[string]*DeviceDayTraffic)
+		l.days[dayKey] = bucket
+	}
+	entry := bucket[norm]
+	if entry == nil {
+		entry = &DeviceDayTraffic{}
+		bucket[norm] = entry
+	}
+	p := l.pendingWAN[norm]
+	availRx := addUint64Sat(p.rx, rxDelta)
+	availTx := addUint64Sat(p.tx, txDelta)
+	// Credit against available headroom BEFORE capping leftover parked backlog,
+	// so legitimate multi-gigabit bursts (>64 MiB per 5s tick) are never truncated
+	// when the total ledger already covers them.
+	creditRx := minUint64(availRx, wanHeadroom(entry.RxBytes, entry.WANRxBytes))
+	creditTx := minUint64(availTx, wanHeadroom(entry.TxBytes, entry.WANTxBytes))
+	if creditRx > 0 || creditTx > 0 {
+		entry.WANRxBytes += creditRx
+		entry.WANTxBytes += creditTx
+		entry.LastSeen = at.Unix()
+		l.dirty = true
+		l.gen++
+	}
+	remRx := availRx - creditRx
+	remTx := availTx - creditTx
+	if remRx > wanPendingCapBytes {
+		remRx = wanPendingCapBytes
+	}
+	if remTx > wanPendingCapBytes {
+		remTx = wanPendingCapBytes
+	}
+	if remRx == 0 && remTx == 0 {
+		delete(l.pendingWAN, norm)
+	} else {
+		if l.pendingWAN == nil {
+			l.pendingWAN = make(map[string]wanPendingDelta, 8)
+		}
+		if p.at.IsZero() {
+			p.at = at
+		}
+		p.rx, p.tx = remRx, remTx
+		l.pendingWAN[norm] = p
+	}
+	l.pruneLocked(at)
+	if len(bucket) > l.maxMACsPerDay {
+		trimDayBucket(bucket, l.maxMACsPerDay)
+	}
+	return creditRx, creditTx, rolled
 }
 
 // RecordCounter tracks an absolute per-MAC byte counter (such as stock ZTE
@@ -324,6 +505,9 @@ func (l *DeviceTrafficLedger) recordDeltaLocked(mac string, rxDelta, txDelta uin
 	rolled := l.lastObservedDay != "" && dayKey != l.lastObservedDay
 	l.currentDay = dayKey
 	l.lastObservedDay = dayKey
+	if rolled {
+		l.pendingWAN = nil
+	}
 
 	bucket := l.days[dayKey]
 	if bucket == nil {
@@ -341,6 +525,7 @@ func (l *DeviceTrafficLedger) recordDeltaLocked(mac string, rxDelta, txDelta uin
 	entry.LastSeen = at.Unix()
 	l.dirty = true
 	l.gen++
+	l.drainPendingWANLocked(mac, entry, at)
 
 	l.pruneLocked(at)
 	if len(bucket) > l.maxMACsPerDay {
@@ -408,6 +593,49 @@ func (l *DeviceTrafficLedger) MarkExported(at time.Time) {
 	l.dirty = true
 	l.gen++
 	l.mu.Unlock()
+}
+
+// ClearTraffic manually clears accumulated ledger data on user request, for
+// example after counter anomalies poisoned the ledger (hardware-acceleration
+// writeback amplification) or after a benchmark the numbers should not keep
+// showing for the whole retention window. scope "wan" zeroes only the
+// WANRxBytes/WANTxBytes split on matching day entries and keeps the totals;
+// scope "all" removes the matching day entries entirely. days 0 clears the
+// whole rolling window; days n>0 restricts clearing to the last n calendar
+// days including today. Parked WAN deltas are dropped either way. Returns the
+// number of per-MAC entries cleared (or zeroed).
+func (l *DeviceTrafficLedger) ClearTraffic(scope string, days int) int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := ""
+	if days > 0 {
+		cutoff = util.DayFloor(l.now()).AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	}
+	cleared := 0
+	for dayKey, bucket := range l.days {
+		if cutoff != "" && dayKey < cutoff {
+			continue
+		}
+		if scope == "wan" {
+			for _, e := range bucket {
+				if e == nil || (e.WANRxBytes == 0 && e.WANTxBytes == 0) {
+					continue
+				}
+				e.WANRxBytes, e.WANTxBytes = 0, 0
+				cleared++
+			}
+			continue
+		}
+		cleared += len(bucket)
+		delete(l.days, dayKey)
+	}
+	l.pendingWAN = nil
+	l.dirty = true
+	l.gen++
+	return cleared
 }
 
 // Dirty reports whether the ledger has unsaved updates.

@@ -158,6 +158,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/traffic/devices/export", s.authRead(s.handleDeviceTrafficExport))
 	mux.HandleFunc("POST /api/v1/traffic/devices/export", s.authMutate(s.handleDeviceTrafficExport))
 	mux.HandleFunc("POST /api/v1/traffic/wan-breakdown", s.authMutate(s.handleWANBreakdown))
+	mux.HandleFunc("POST /api/v1/traffic/devices/clear", s.authMutate(s.handleDeviceTrafficClear))
 
 	mux.HandleFunc("POST /api/v1/system/backup", s.authMutate(s.handleBackup))
 	mux.HandleFunc("GET /api/v1/system/backup/usb", s.authRead(s.handleUSBBackupList))
@@ -841,6 +842,7 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 type deviceTrafficBackend interface {
 	DeviceTraffic(days int, includeDaily bool) stewards.DeviceTrafficReport
 	MarkDeviceTrafficExported()
+	ClearDeviceTraffic(scope string, days int) (int, error)
 }
 
 func parseDeviceTrafficDays(r *http.Request) int {
@@ -905,6 +907,27 @@ func (s *Server) handleWANBreakdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleDeviceTrafficClear(w http.ResponseWriter, r *http.Request) {
+	tb, ok := s.be.(deviceTrafficBackend)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, "unsupported", "当前后端不支持清空按设备累计流量")
+		return
+	}
+	var req struct {
+		Scope string `json:"scope"`
+		Days  int    `json:"days"`
+	}
+	if !decodeJSON(w, r, &req, 512) {
+		return
+	}
+	cleared, err := tb.ClearDeviceTraffic(strings.ToLower(strings.TrimSpace(req.Scope)), req.Days)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "clear_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": cleared})
 }
 
 func (s *Server) handleDeviceTrafficExport(w http.ResponseWriter, r *http.Request) {

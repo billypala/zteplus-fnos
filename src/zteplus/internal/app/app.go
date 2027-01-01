@@ -110,6 +110,9 @@ type Options struct {
 	// Doctor seams keep the one-click doctor 100% offline in unit tests.
 	DoctorDial func(context.Context, string, time.Duration) error
 	DoctorDNS  func(context.Context) ([]string, error)
+	// LANProbe overrides live br0 IPv4/CIDR detection (tests). Production leaves
+	// it nil and probes the OS bridge interface only when Plane is nil.
+	LANProbe func(iface string) (bindAddr, lanCIDR string, ok bool)
 	// StockTune overrides the stock system telemetry/tuning engine (tests).
 	StockTune *stocktune.Engine
 	// StockWeb overrides the local stock :80 web admin service (tests).
@@ -167,6 +170,14 @@ type App struct {
 	wanAcctCancel   context.CancelFunc
 	wanAcctDone     chan struct{}
 	wanAcctLastErr  string
+	wanLastWANRx    uint64
+	wanLastWANTx    uint64
+	wanLastWANIface string
+	wanLastWANAt    time.Time
+	wanLastScanAt   time.Time
+	wanWANSeen      bool
+	wanClamped      bool
+	wanLastClampLog time.Time
 	wanAcctStatMu   sync.Mutex
 	wanAcctAttrRx   uint64
 	wanAcctAttrTx   uint64
@@ -458,6 +469,7 @@ func New(opts Options) (*App, error) {
 	a.wanAcct = stewards.NewWANAccounting(stewards.WANAccountingOptions{
 		ProcPath:    opts.ConntrackPath,
 		AcctPath:    opts.ConntrackAcctPath,
+		MarkerPath:  filepath.Join(cfg.RuntimeDir, "conntrack-acct-owned"),
 		IsLANClient: a.isLANClientAddr,
 	})
 	a.telemetry = stewards.NewTelemetryStore(a.hw.Tier, a.now)
@@ -481,6 +493,7 @@ func New(opts Options) (*App, error) {
 	if err := a.recoverRestore(); err != nil {
 		return nil, err
 	}
+	a.reconcileStartupLAN(&cfg)
 	bindAddr := cfg.Dataplane.EffectiveBindAddress()
 	realDNSPort := cfg.DNS.EffectiveRealDNSPort()
 	if opts.Plane != nil {
@@ -708,6 +721,25 @@ func (a *App) healStockDevAndLegacySSH(ctx context.Context, cfg config.Config) {
 	} else if startPatched {
 		a.log.Printf("devheal: patched legacy /Plugin/apps/zteplus/start.sh to detach init.sh and avoid blocking PluginInfo/pc on boot")
 	}
+	if sshWrapPatched, sshWrapErr := platform.PatchLegacySSHStartWrapper(
+		"/Plugin/apps/ssh32/start.sh",
+		"/Plugin/ssh32/start.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); sshWrapErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/ssh32/start.sh skipped: %v", sshWrapErr)
+	} else if sshWrapPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/ssh32/start.sh to detach pre-v2.3.7 60s wait loop on boot")
+	}
+	if initPatched, initErr := platform.PatchLegacyInitTmpfsScript(
+		"/Plugin/apps/zteplus/init.sh",
+		cfg.Plugins.FlashFloorBytes,
+		a.flashFree,
+	); initErr != nil {
+		a.log.Printf("devheal: patch /Plugin/apps/zteplus/init.sh skipped: %v", initErr)
+	} else if initPatched {
+		a.log.Printf("devheal: patched legacy /Plugin/apps/zteplus/init.sh tmpfs ceiling (32m/96m/128m, takes effect after reboot)")
+	}
 }
 
 func (a *App) recheckStockDevAfterBoot(ctx context.Context, delay time.Duration) {
@@ -886,9 +918,11 @@ func (a *App) Start(ctx context.Context) (outcomeErr error) {
 
 		// Reapply persisted IPv6 suffix allow rules (ip6tables is empty after boot).
 		if len(cfg.IPv6) > 0 {
+			a.ip6Mu.Lock()
 			if err := a.ip6.Apply(ctx, cfg.IPv6); err != nil {
 				a.log.Printf("ipv6 guard: %v", err)
 			}
+			a.ip6Mu.Unlock()
 		}
 	}
 	if cfg.SideStore.Enabled && a.sidestore != nil {
@@ -1168,6 +1202,28 @@ func (a *App) MarkDeviceTrafficExported() {
 	}
 	a.devTraffic.MarkExported(a.now())
 	a.saveDeviceTraffic(false)
+}
+
+// ClearDeviceTraffic manually clears accumulated per-device traffic data on
+// user request (for example after counter anomalies poisoned the ledger) and
+// persists the compacted ledger immediately. scope "wan" zeroes only the
+// WAN split fields and keeps the total ledger; scope "all" removes every
+// matching day entry. days 0 clears the whole retention window; days n>0
+// restricts clearing to the last n calendar days including today.
+func (a *App) ClearDeviceTraffic(scope string, days int) (int, error) {
+	if scope != "wan" && scope != "all" {
+		return 0, errors.New("scope 仅支持 wan（仅外网拆分）或 all（全部累计）")
+	}
+	if days < 0 || days > 30 {
+		return 0, errors.New("days 取值 0（全部保留天数）或 1..30")
+	}
+	if a.devTraffic == nil {
+		return 0, errors.New("设备流量账本未启用")
+	}
+	cleared := a.devTraffic.ClearTraffic(scope, days)
+	a.saveDeviceTraffic(true)
+	a.log.Printf("device traffic: manually cleared scope=%s days=%d entries=%d", scope, days, cleared)
+	return cleared, nil
 }
 
 // SecGuard exposes the security steward for the daemon's 30 s loop.
@@ -1876,6 +1932,7 @@ func (a *App) reconcileLoop(ctx context.Context) {
 					a.raiseAlert(model.Alert{ID: "reconcile", Level: "warn", Code: "dataplane_reconcile", Message: err.Error()})
 				}
 				a.syncAccess(ctx, false)
+				a.reconcileIPv6(ctx)
 				if a.sidestore != nil {
 					if err := a.sidestore.Reconcile(ctx); err != nil {
 						a.log.Printf("sidestore reconcile: %v", err)
@@ -2459,6 +2516,56 @@ func (a *App) secGuardSteward() model.StewardStatus {
 	return st
 }
 
+func (a *App) reconcileIPv6(ctx context.Context) {
+	if a.ip6 == nil {
+		return
+	}
+	a.ip6Mu.Lock()
+	defer a.ip6Mu.Unlock()
+	repaired, err := a.ip6.Reconcile(ctx, a.store.Get().IPv6)
+	if err != nil {
+		a.log.Printf("ipv6 guard reconcile: %v", err)
+	} else if repaired {
+		a.log.Printf("ipv6 guard: restored ip6tables allow rules")
+	}
+}
+
+func (a *App) ipv6GuardSteward(cfg config.Config) model.StewardStatus {
+	st := model.StewardStatus{ID: "ipv6-guard", Name: "IPv6 端口放行", Enabled: true}
+	enabled := 0
+	for _, r := range cfg.IPv6 {
+		if r.Enabled {
+			enabled++
+		}
+	}
+	if enabled == 0 {
+		st.State = "ready"
+		return st
+	}
+	if a.dpEngineFailed.Load() {
+		st.State = "degraded"
+		st.Summary = "防火墙引擎校验失败，IPv6 放行未生效"
+		return st
+	}
+	if a.ip6 == nil {
+		st.State = "degraded"
+		return st
+	}
+	if a.ip6.LastError() != "" {
+		st.State = "degraded"
+		st.Summary = "规则应用失败，巡检将自动重试"
+		return st
+	}
+	if !a.ip6.Installed() {
+		st.State = "degraded"
+		st.Summary = "规则尚未生效，等待巡检自动恢复"
+		return st
+	}
+	st.State = "active"
+	st.Summary = fmt.Sprintf("%d 条放行规则生效中", enabled)
+	return st
+}
+
 // Status implements server.Backend.
 func (a *App) Status() model.Status {
 	cfg := a.store.Get()
@@ -2496,7 +2603,7 @@ func (a *App) Status() model.Status {
 			{ID: "vendor-orch", Name: "UU/玩辰共存", Enabled: true, State: vendorState},
 			{ID: "notify-center", Name: "通知中心", Enabled: true, State: "ready"},
 			{ID: "home-ha-bridge", Name: "Home Assistant", Enabled: true, State: "ready"},
-			{ID: "ipv6-guard", Name: "IPv6 端口放行", Enabled: true, State: "ready"},
+			a.ipv6GuardSteward(cfg),
 			{ID: "wol-pro", Name: "网络唤醒", Enabled: true, State: "ready"},
 		},
 		Alerts:     a.alerts.Tail(10),
@@ -2522,6 +2629,9 @@ func (a *App) storageStatus(cfg config.Config) model.StorageStatus {
 	}
 	if free, err := util.FreeSpace(cfg.RuntimeDir); err == nil {
 		st.RuntimeFreeBytes = free
+	}
+	if total, err := util.TotalSpace(cfg.RuntimeDir); err == nil {
+		st.RuntimeTotalBytes = total
 	}
 	a.storageMu.Lock()
 	defer a.storageMu.Unlock()
@@ -2684,6 +2794,127 @@ func resolveStockRouterIP(brIface, bindAddr, lanCIDR string) string {
 		}
 	}
 	return ""
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPrivateOrCGNATv4(addr netip.Addr) bool {
+	if !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return false
+	}
+	return addr.IsPrivate() || cgnatPrefix.Contains(addr)
+}
+
+// detectLiveLAN inspects the bridge interface (e.g. br0) for its active private
+// or CGNAT IPv4 address and subnet CIDR. Public/link-local/host(/32) addresses
+// are ignored so SecGuard and LAN dataplane rules never open to a WAN subnet.
+func detectLiveLAN(brIface string) (bindAddr, lanCIDR string, ok bool) {
+	ifaceName := strings.TrimSpace(brIface)
+	if ifaceName == "" {
+		ifaceName = "br0"
+	}
+	ifc, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return "", "", false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return "", "", false
+	}
+	var fallbackBind, fallbackCIDR string
+	for _, a := range addrs {
+		ipNet, isNet := a.(*net.IPNet)
+		if !isNet {
+			continue
+		}
+		ip4 := ipNet.IP.To4()
+		if ip4 == nil {
+			continue
+		}
+		addr, addrOK := netip.AddrFromSlice(ip4)
+		if !addrOK || !isPrivateOrCGNATv4(addr) {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 32 || ones < 8 || ones > 30 {
+			continue
+		}
+		cidr := netip.PrefixFrom(addr, ones).Masked().String()
+		if addr.IsPrivate() {
+			return addr.String(), cidr, true
+		}
+		if fallbackBind == "" {
+			fallbackBind, fallbackCIDR = addr.String(), cidr
+		}
+	}
+	if fallbackBind != "" {
+		return fallbackBind, fallbackCIDR, true
+	}
+	return "", "", false
+}
+
+func (a *App) probeLiveLAN(brIface string) (string, string, bool) {
+	var bindAddr, lanCIDR string
+	var ok bool
+	if a.opts.LANProbe != nil {
+		bindAddr, lanCIDR, ok = a.opts.LANProbe(brIface)
+	} else if a.opts.Plane == nil {
+		bindAddr, lanCIDR, ok = detectLiveLAN(brIface)
+	}
+	if !ok {
+		return "", "", false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(bindAddr))
+	if err != nil || !isPrivateOrCGNATv4(addr) {
+		return "", "", false
+	}
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(lanCIDR))
+	if err != nil || !pfx.Addr().Is4() || pfx.Bits() < 8 || pfx.Bits() > 30 || !pfx.Contains(addr) {
+		return "", "", false
+	}
+	return addr.String(), pfx.Masked().String(), true
+}
+
+// reconcileStartupLAN follows the live br0 IPv4/CIDR when the user has changed
+// the router LAN subnet or switched to AP/bridge mode after installing ZTEPlus.
+// It performs zero disk writes when the configured subnet already matches, and
+// respects the persistent flash headroom floor before updating config.json.
+func (a *App) reconcileStartupLAN(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	liveBind, liveCIDR, ok := a.probeLiveLAN(cfg.Dataplane.BrIface)
+	if !ok {
+		return
+	}
+	curBind := cfg.Dataplane.EffectiveBindAddress()
+	curCIDR := strings.TrimSpace(cfg.Dataplane.LanCIDR)
+	if liveBind == curBind && liveCIDR == curCIDR {
+		return
+	}
+	a.log.Printf("lan sync: %s live=%s (%s) differs from config=%s (%s); following live LAN",
+		firstNonEmpty(strings.TrimSpace(cfg.Dataplane.BrIface), "br0"), liveBind, liveCIDR, curBind, curCIDR)
+	cfg.Dataplane.BindAddress = liveBind
+	cfg.Dataplane.LanCIDR = liveCIDR
+
+	floor := cfg.Plugins.FlashFloorBytes
+	if floor <= 0 {
+		floor = 2621440
+	}
+	if free, err := a.flashFree(filepath.Dir(a.store.Path())); err != nil {
+		a.log.Printf("lan sync: skipped saving config.json (stat flash free space: %v)", err)
+		return
+	} else if free < floor+(64<<10) {
+		a.log.Printf("lan sync: skipped saving config.json (flash headroom %d B below safety floor)", free)
+		return
+	}
+	if err := a.store.Update(func(c *config.Config) error {
+		c.Dataplane.BindAddress = liveBind
+		c.Dataplane.LanCIDR = liveCIDR
+		return nil
+	}); err != nil {
+		a.log.Printf("lan sync: failed to persist updated LAN subnet: %v", err)
+	}
 }
 
 // History implements server.Backend.

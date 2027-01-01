@@ -3643,7 +3643,7 @@ func TestArchAwareHeadroomCapsAndVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read VERSION: %v", err)
 	}
-	if strings.TrimSpace(string(rawVer)) != "0.2.4-beta" || Version != "0.2.4-beta" {
+	if strings.TrimSpace(string(rawVer)) != "0.2.5-beta" || Version != "0.2.5-beta" {
 		t.Fatalf("version mismatch: file=%q var=%q", strings.TrimSpace(string(rawVer)), Version)
 	}
 	// Verify readable Chinese download error classification preserves raw detail.
@@ -4676,5 +4676,98 @@ func TestClearingAdblockURLRemovesRAMLiveFeedImmediately(t *testing.T) {
 	}
 	if rules, src, _ := app.adblock.Stats(); rules != 0 || src != "none" {
 		t.Fatalf("in-flight fetch resurrected rules=%d src=%q, want 0 none", rules, src)
+	}
+}
+
+func TestAdblockSchedulerColdBootAndRetryBackoff(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.AdblockEnabled = true
+	cfg.AdblockURL = "https://lists.example.com/ads.txt"
+	cfg.AdblockRefreshHours = 24 // 24 * 10ms = 240ms full cycle
+
+	var calls atomic.Int32
+	callTimes := make(chan time.Time, 8)
+	app := &App{
+		configPath:         filepath.Join(dir, "config.json"),
+		dataDir:            dir,
+		runDir:             dir,
+		cfg:                cfg,
+		auth:               NewAuthManager(),
+		adblock:            NewAdblock(),
+		dataplane:          NewDataplane(&mockRunner{}),
+		sys:                NewSysInspector(&mockRunner{}, dir),
+		stopCh:             make(chan struct{}),
+		refreshWakeCh:      make(chan struct{}, 1),
+		adblockRefreshUnit: 10 * time.Millisecond,
+		adblockRefreshFn: func(ctx context.Context, url string, c Config) (int, int, error) {
+			n := calls.Add(1)
+			callTimes <- time.Now()
+			if n <= 2 {
+				return 0, 0, errors.New("wan not ready yet")
+			}
+			return 42, 1024, nil
+		},
+	}
+
+	started := time.Now()
+	app.StartAdblockScheduler()
+	defer app.CloseHTTP()
+
+	// Cold boot without RAM feed must fire promptly (well before 240ms full cycle),
+	// and two transient failures must retry via short backoff instead of waiting 240ms.
+	var ts [3]time.Time
+	for i := 0; i < 3; i++ {
+		select {
+		case ts[i] = <-callTimes:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("timed out waiting for cold-boot refresh attempt #%d", i+1)
+		}
+	}
+	if elapsed := ts[2].Sub(started); elapsed >= 200*time.Millisecond {
+		t.Fatalf("3 cold-boot attempts took %v, expected short backoff well under full 240ms interval", elapsed)
+	}
+	// After succeeding on attempt #3, it must settle into the normal 240ms interval (no immediate 4th call).
+	select {
+	case extra := <-callTimes:
+		if dt := extra.Sub(ts[2]); dt < 150*time.Millisecond {
+			t.Fatalf("unexpected early 4th refresh %v after success (want ~240ms interval)", dt)
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+	app.CloseHTTP()
+
+	// Warm restart with existing ram:ads-live.txt must NOT trigger an immediate cold-boot fetch.
+	warmDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(warmDir, "ads-live.txt"), []byte("ads.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warmAdblock := NewAdblock()
+	if n, src, err := warmAdblock.Reload(cfg, warmDir, warmDir); err != nil || n != 1 || src != "ram:ads-live.txt" {
+		t.Fatalf("warm Reload = (%d, %s, %v)", n, src, err)
+	}
+	var warmCalls atomic.Int32
+	warmApp := &App{
+		configPath:         filepath.Join(warmDir, "config.json"),
+		dataDir:            warmDir,
+		runDir:             warmDir,
+		cfg:                cfg,
+		auth:               NewAuthManager(),
+		adblock:            warmAdblock,
+		dataplane:          NewDataplane(&mockRunner{}),
+		sys:                NewSysInspector(&mockRunner{}, warmDir),
+		stopCh:             make(chan struct{}),
+		refreshWakeCh:      make(chan struct{}, 1),
+		adblockRefreshUnit: 20 * time.Millisecond, // 24 * 20ms = 480ms
+		adblockRefreshFn: func(ctx context.Context, url string, c Config) (int, int, error) {
+			warmCalls.Add(1)
+			return 1, 16, nil
+		},
+	}
+	warmApp.StartAdblockScheduler()
+	time.Sleep(100 * time.Millisecond)
+	warmApp.CloseHTTP()
+	if got := warmCalls.Load(); got != 0 {
+		t.Fatalf("warm restart with ram:ads-live.txt triggered %d early refreshes, want 0", got)
 	}
 }

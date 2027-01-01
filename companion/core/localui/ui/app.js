@@ -4584,6 +4584,12 @@
         cleanTag.className = "tag ok";
         cleanTag.textContent = "纯净原厂";
         head.appendChild(cleanTag);
+      } else if (it.stock_uu_pending === true) {
+        var uuTag = document.createElement("span");
+        uuTag.className = "tag warn";
+        uuTag.textContent = "原厂 UU 待核实";
+        uuTag.title = "检测到 QdUUplugindEnable=1（与原厂网易 UU 共用字段），允许选择恢复与迁移；实际还原时将核验原厂 UU 备份状态";
+        head.appendChild(uuTag);
       } else if (it.clean_stock === false) {
         var snapTag = document.createElement("span");
         snapTag.className = "tag warn";
@@ -4603,7 +4609,9 @@
       if (it.model) { metaParts.push(it.model); }
       if (it.firmware) { metaParts.push((it.firmware_recorded ? "" : "设备记录提示 ") + it.firmware); }
       if (it.host) { metaParts.push(it.host); }
-      if (it.clean_stock === false) {
+      if (it.stock_uu_pending === true) {
+        metaParts.push("原厂 UU 开关开启（还原时按设备实测状态核验）");
+      } else if (it.clean_stock === false) {
         metaParts.push("含已装插件/非出厂态（仅作留底，不用于导入覆盖原厂）");
       }
       if (metaParts.length) {
@@ -4631,16 +4639,36 @@
       var actions = document.createElement("div");
       actions.className = "row tight vault-item-actions";
 
-      if (it.download_url && state.capabilities.download_supported) {
-        var exp = document.createElement("a");
-        exp.className = "btn-link ghost tiny";
-        exp.href = it.download_url;
-        exp.setAttribute("download", "");
-        exp.textContent = "导出";
-        actions.appendChild(exp);
+      if (state.capabilities.download_supported) {
+        if (it.bundle_download_url) {
+          var expZip = document.createElement("a");
+          expZip.className = "btn-link ghost tiny";
+          expZip.href = it.bundle_download_url;
+          expZip.setAttribute("download", "");
+          expZip.title = "导出完整备份包（含 config.bin 与同机身份清单），卸载重装或换机后可通过「导入迁移包」完整恢复同机校验";
+          expZip.textContent = "导出 (.zip)";
+          actions.appendChild(expZip);
+
+          if (it.download_url) {
+            var expBin = document.createElement("a");
+            expBin.className = "btn-link ghost tiny";
+            expBin.href = it.download_url;
+            expBin.setAttribute("download", "");
+            expBin.title = "仅下载裸 config.bin（供中兴原厂管理页面直接导入；不含同机清单）";
+            expBin.textContent = "原厂 .bin";
+            actions.appendChild(expBin);
+          }
+        } else if (it.download_url) {
+          var exp = document.createElement("a");
+          exp.className = "btn-link ghost tiny";
+          exp.href = it.download_url;
+          exp.setAttribute("download", "");
+          exp.textContent = "导出 .bin";
+          actions.appendChild(exp);
+        }
       }
 
-      if (it.config_bin_path && it.clean_stock !== false) {
+      if (it.config_bin_path && (it.clean_stock !== false || it.stock_uu_pending === true)) {
         var useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "ghost tiny";
@@ -6022,13 +6050,49 @@
     }
     if ($("btn-export-migration")) {
       $("btn-export-migration").addEventListener("click", function (e) {
+        var btn = $("btn-export-migration");
         var hasCleanStock = (state.backups || []).some(function (b) {
-          return b && b.clean_stock !== false;
+          return b && (b.clean_stock !== false || b.stock_uu_pending === true);
         });
-        var hasKeys = (state.lastKeyCount > 0) || !!(state.discovered && Array.isArray(state.discovered.ssh_keys) && state.discovered.ssh_keys.length > 0);
-        if (!hasCleanStock && !hasKeys) {
+        var d = state.discovered || {};
+        var workDirNorm = String(d.work_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        var keysDirNorm = String(d.keys_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        var uploadsPrefix = workDirNorm ? (workDirNorm + "/uploads/") : "";
+        var activeKeyRaw = ($("sshKey") && $("sshKey").value || "").trim();
+        var activeKeyNorm = activeKeyRaw.replace(/\\/g, "/");
+        var activeUploadedName = "";
+        if (uploadsPrefix && activeKeyNorm.toLowerCase().indexOf(uploadsPrefix) === 0) {
+          var rest = activeKeyNorm.slice(uploadsPrefix.length);
+          if (rest && rest.indexOf("/") === -1) {
+            activeUploadedName = rest;
+          }
+        }
+        var managedKeyCount = 0;
+        var uploadedKeyCount = 0;
+        (Array.isArray(d.ssh_keys) ? d.ssh_keys : []).forEach(function (k) {
+          var p = String(k && k.path || "").replace(/\\/g, "/").toLowerCase();
+          if (keysDirNorm && p.indexOf(keysDirNorm + "/") === 0) {
+            managedKeyCount++;
+          } else if (uploadsPrefix && p.indexOf(uploadsPrefix) === 0) {
+            uploadedKeyCount++;
+          }
+        });
+        var hasExportableKeys = managedKeyCount > 0 || !!activeUploadedName;
+        var exportHref = "/api/migration/export?active_key_file=" + encodeURIComponent(activeUploadedName || "");
+        btn.setAttribute("href", exportHref);
+        if (!hasCleanStock && !hasExportableKeys) {
           if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
-          showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+          if (uploadedKeyCount > 0) {
+            showToast("请先在连接设置中选中已上传的 SSH 私钥，再导出迁移包", "warn");
+          } else {
+            showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+          }
+          return;
+        }
+        if (activeKeyRaw && !activeUploadedName && managedKeyCount === 0 && !(keysDirNorm && activeKeyNorm.toLowerCase().indexOf(keysDirNorm + "/") === 0)) {
+          appendLog("提示：当前选用的外部 SSH 私钥不在工具箱数据目录中，迁移包不会自动打包外部目录私钥，换机请单独携带该私钥。");
+        } else if (!activeUploadedName && managedKeyCount === 0 && uploadedKeyCount > 0) {
+          appendLog("提示：本次迁移包仅包含配置备份；如需一并导出手动上传的 SSH 私钥，请先在连接设置中选用该私钥后再导出。");
         }
       });
     }
