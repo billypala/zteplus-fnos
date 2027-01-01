@@ -167,7 +167,216 @@
     pendingUpload: null,
     cookieAuthOK: true,
     forceTryAckKey: "",
+    extBackup: null,
   };
+
+  function getMobileBridge() {
+    if (typeof window === "undefined") { return null; }
+    var b = window.ZTEPlusMobile || window.ZTEPlusAndroid;
+    return (b && typeof b === "object") ? b : null;
+  }
+
+  function computeMigrationExportInfo() {
+    var hasCleanStock = (state.backups || []).some(function (b) {
+      return b && (b.clean_stock !== false || b.stock_uu_pending === true);
+    });
+    var d = state.discovered || {};
+    var workDirNorm = String(d.work_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    var keysDirNorm = String(d.keys_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    var uploadsPrefix = workDirNorm ? (workDirNorm + "/uploads/") : "";
+    var activeKeyRaw = ($("sshKey") && $("sshKey").value || "").trim();
+    var activeKeyNorm = activeKeyRaw.replace(/\\/g, "/");
+    var activeUploadedName = "";
+    if (uploadsPrefix && activeKeyNorm.toLowerCase().indexOf(uploadsPrefix) === 0) {
+      var rest = activeKeyNorm.slice(uploadsPrefix.length);
+      if (rest && rest.indexOf("/") === -1) {
+        activeUploadedName = rest;
+      }
+    }
+    var managedKeyCount = 0;
+    var uploadedKeyCount = 0;
+    (Array.isArray(d.ssh_keys) ? d.ssh_keys : []).forEach(function (k) {
+      var p = String(k && k.path || "").replace(/\\/g, "/").toLowerCase();
+      if (keysDirNorm && p.indexOf(keysDirNorm + "/") === 0) {
+        managedKeyCount++;
+      } else if (uploadsPrefix && p.indexOf(uploadsPrefix) === 0) {
+        uploadedKeyCount++;
+      }
+    });
+    var hasExportableKeys = managedKeyCount > 0 || !!activeUploadedName;
+    return {
+      hasCleanStock: hasCleanStock,
+      hasExportableKeys: hasExportableKeys,
+      canExport: hasCleanStock || hasExportableKeys,
+      managedKeyCount: managedKeyCount,
+      uploadedKeyCount: uploadedKeyCount,
+      activeKeyRaw: activeKeyRaw,
+      activeKeyNorm: activeKeyNorm,
+      activeUploadedName: activeUploadedName,
+      keysDirNorm: keysDirNorm,
+      href: "/api/migration/export?active_key_file=" + encodeURIComponent(activeUploadedName || ""),
+    };
+  }
+
+  function handleMigrationExportClick(e, btn) {
+    var info = computeMigrationExportInfo();
+    if (btn) { btn.setAttribute("href", info.href); }
+    if (!info.canExport) {
+      if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
+      if (info.uploadedKeyCount > 0) {
+        showToast("请先在连接设置中选中已上传的 SSH 私钥，再导出迁移包", "warn");
+      } else {
+        showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
+      }
+      return;
+    }
+    if (info.activeKeyRaw && !info.activeUploadedName && info.managedKeyCount === 0 && !(info.keysDirNorm && info.activeKeyNorm.toLowerCase().indexOf(info.keysDirNorm + "/") === 0)) {
+      appendLog("提示：当前选用的外部 SSH 私钥不在工具箱数据目录中，迁移包不会自动打包外部目录私钥，换机请单独携带该私钥。");
+    } else if (!info.activeUploadedName && info.managedKeyCount === 0 && info.uploadedKeyCount > 0) {
+      appendLog("提示：本次迁移包仅包含配置备份；如需一并导出手动上传的 SSH 私钥，请先在连接设置中选用该私钥后再导出。");
+    }
+  }
+
+  function formatShortLocalTime(iso) {
+    if (!iso) { return ""; }
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) { return ""; }
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+      pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function refreshAndroidExternalBackup(eventPayload) {
+    var block = $("android-ext-backup-block");
+    if (!block) { return; }
+    var bridge = getMobileBridge();
+    if (!bridge || typeof bridge.getExternalBackupState !== "function") {
+      block.hidden = true;
+      state.extBackup = null;
+      return;
+    }
+    var st = null;
+    try {
+      var raw = bridge.getExternalBackupState();
+      st = typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch (err) {
+      st = null;
+    }
+    if (!st || !st.supported) {
+      block.hidden = true;
+      state.extBackup = null;
+      return;
+    }
+    state.extBackup = st;
+    block.hidden = false;
+
+    var badge = $("ext-backup-badge");
+    if (badge) {
+      if (st.bound) {
+        badge.textContent = "已绑定";
+        badge.className = "tag ok";
+      } else if (st.permissionLost) {
+        badge.textContent = "权限已失效";
+        badge.className = "tag warn";
+      } else {
+        badge.textContent = "未绑定";
+        badge.className = "tag neutral";
+      }
+    }
+    var isIOSOS = String(state.capabilities.platform || "").toLowerCase() === "ios";
+    var pathEl = $("ext-backup-path");
+    if (pathEl) {
+      if (st.bound && st.label) {
+        pathEl.textContent = st.label;
+        pathEl.classList.remove("muted");
+      } else if (st.permissionLost) {
+        pathEl.textContent = "上次绑定的外置目录读写权限已失效，请重新选择可见目录。";
+        pathEl.classList.add("muted");
+      } else {
+        pathEl.textContent = isIOSOS
+          ? "尚未绑定；可选择「文件」App 中的「我的 iPhone」或 iCloud 云盘目录，卸载或重签工具箱后备份仍保留。"
+          : "尚未绑定；可选择 Download 下的自建子目录（如 ZTEPlus），卸载工具箱后备份仍保留。";
+        pathEl.classList.add("muted");
+      }
+    }
+    var metaEl = $("ext-backup-meta");
+    if (metaEl) {
+      if (st.lastSyncName) {
+        var when = formatShortLocalTime(st.lastSyncAt);
+        metaEl.textContent = "最近已核验同步：" + st.lastSyncName + (when ? " · " + when : "");
+        metaEl.hidden = false;
+      } else {
+        metaEl.hidden = true;
+      }
+    }
+    if ($("btn-ext-pick-dir")) {
+      $("btn-ext-pick-dir").textContent = st.bound ? "更换目录" : "选择保存目录";
+    }
+    if ($("btn-ext-sync-now")) {
+      $("btn-ext-sync-now").hidden = !st.bound;
+    }
+    if ($("btn-ext-clear-dir")) {
+      $("btn-ext-clear-dir").hidden = !st.bound && !st.permissionLost;
+    }
+    if ($("ext-backup-auto-wrap")) {
+      $("ext-backup-auto-wrap").hidden = !st.bound;
+    }
+    if ($("chk-ext-auto-sync")) {
+      $("chk-ext-auto-sync").checked = !!st.autoSync;
+    }
+
+    if (eventPayload && typeof eventPayload === "object") {
+      if (eventPayload.event === "bound" && st.label) {
+        appendLog("已绑定外置备份目录：" + st.label);
+        showToast("已绑定外置备份目录：" + st.label, "ok");
+      } else if (eventPayload.event === "cleared") {
+        appendLog("已解除外置备份目录绑定");
+        showToast("已解除外置备份目录绑定", "ok");
+      } else if (eventPayload.event === "synced") {
+        var fname = eventPayload.fileName || st.lastSyncName || "zteplus-migration.zip";
+        appendLog((eventPayload.auto ? "已自动同步" : "已同步") + "迁移包到外置目录并通过回读核验：" + fname);
+      } else if (eventPayload.event === "sync_failed") {
+        var ferr = eventPayload.error || "写入或回读核验未通过";
+        appendLog("外置目录同步失败：" + ferr);
+        showToast("外置目录同步失败：" + ferr, "warn");
+      } else if (eventPayload.event === "permission_lost") {
+        appendLog("提示：外置备份目录权限已失效，请重新选择目录。");
+        showToast("外置备份目录权限已失效，请重新选择目录", "warn");
+      }
+    }
+  }
+
+  function triggerExternalBackupSync(isAuto) {
+    var bridge = getMobileBridge();
+    if (!bridge || typeof bridge.syncExternalBackup !== "function") { return; }
+    if (!state.extBackup || !state.extBackup.bound) {
+      if (!isAuto) { showToast("请先选择并绑定外置备份目录", "warn"); }
+      return;
+    }
+    var info = computeMigrationExportInfo();
+    if (!info.canExport) {
+      if (!isAuto) { showToast("暂无可同步的纯净原厂备份或私钥，请先备份配置", "warn"); }
+      return;
+    }
+    appendLog(isAuto ? "正在自动同步迁移包到外置备份目录…" : "正在同步迁移包到外置备份目录…");
+    try {
+      bridge.syncExternalBackup(info.href, !!isAuto);
+    } catch (err) {
+      appendLog("调用外置目录同步失败：" + ((err && err.message) || "未知错误"));
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    window.__zteplusExternalBackupEvent = function (raw) {
+      var payload = null;
+      try {
+        payload = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (err) {
+        payload = null;
+      }
+      refreshAndroidExternalBackup(payload);
+    };
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -466,6 +675,23 @@
     return { version: ver, platform: plat };
   }
 
+  function isPluginDaemonLiteInspect(ins) {
+    if (!ins) { return false; }
+    if (String(ins.profile_id || "").toLowerCase() === "e2633") { return true; }
+    if (typeof resolveEffectiveCapabilities === "function") {
+      var caps = resolveEffectiveCapabilities(ins);
+      if (caps && String(caps.ssh_authorized_keys_path || "").indexOf("/tmpapp/") === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function flashMountForInspect(ins) {
+    if (!ins || ins.support_tier !== "lite_beta") { return "/Plugin"; }
+    return isPluginDaemonLiteInspect(ins) ? "/tmpapp" : "/status";
+  }
+
   function buildEnvStampText() {
     var meta = readBootMeta();
     var parts = [];
@@ -477,7 +703,7 @@
       if (modelLabel) { parts.push(modelLabel); }
       if (ins.firmware) { parts.push(ins.firmware); }
       if (typeof ins.plugin_free_bytes === "number" && ins.plugin_free_bytes > 0) {
-        var mount = (ins.support_tier === "lite_beta") ? "/status" : "/Plugin";
+        var mount = flashMountForInspect(ins);
         parts.push(mount + " 余 " + (ins.plugin_free_bytes / (1024 * 1024)).toFixed(2) + " MiB");
       }
     }
@@ -603,7 +829,7 @@
       var safeFw = sanitizeClientFirmware(ins.firmware);
       if (safeFw) { parts.push(safeFw); }
       if (typeof ins.plugin_free_bytes === "number" && ins.plugin_free_bytes > 0) {
-        var mount = (ins.support_tier === "lite_beta") ? "/status" : "/Plugin";
+        var mount = flashMountForInspect(ins);
         parts.push(mount + " 余 " + (ins.plugin_free_bytes / (1024 * 1024)).toFixed(2) + " MiB");
       }
     }
@@ -1001,6 +1227,8 @@
       }
     }
     var isAndroid = isSandboxStorage();
+    var isAndroidOS = String(caps.platform || "").toLowerCase() === "android";
+    var isIOSOS = String(caps.platform || "").toLowerCase() === "ios";
     var writeSshCfgBtn = $("btn-write-ssh-cfg");
     if (writeSshCfgBtn) {
       var effCaps = resolveEffectiveCapabilities(state.lastInspect);
@@ -1010,7 +1238,15 @@
     if (exportMigBtn) {
       exportMigBtn.hidden = !caps.download_supported;
     }
-    var mobileStorage = "配置备份保存在软件内部存储中，无需额外权限；卸载或清除应用数据会删除备份和密钥，请提前导出另存。";
+    var filesExportMigBtn = $("btn-files-export-migration");
+    if (filesExportMigBtn) {
+      filesExportMigBtn.hidden = !caps.download_supported;
+    }
+    var mobileStorage = isAndroidOS
+      ? "备份与私钥保存在应用内部沙盒目录（Android 11+ 系统文件管理器无法直接查看，卸载或清除应用数据会删除）。请点下方按钮导出 .zip 另存，或绑定外置目录自动留底。"
+      : isIOSOS
+        ? "备份与私钥保存在应用内部沙盒目录（系统「文件」App 无法直接查看，卸载或重签重装会清除）。请点下方按钮导出 .zip 另存，或绑定「文件」目录自动留底。"
+        : "配置备份保存在软件内部存储中，无需额外权限；卸载或清除应用数据会删除备份和密钥，请提前导出另存。";
     var vaultNotice = $("vault-storage-notice");
     if (vaultNotice) {
       vaultNotice.textContent = isAndroid
@@ -1022,6 +1258,7 @@
         ? mobileStorage
         : "备份与私钥均保存在本机目录，重装工具箱不会删除。";
     }
+    refreshAndroidExternalBackup();
   }
 
   function loadCapabilities() {
@@ -1776,13 +2013,15 @@
 
   function defaultCapabilitiesForTier(tier, profileId) {
     if (tier === "lite_beta") {
-      var isArm64Lite = String(profileId || "").toLowerCase() === "sr6110" || String(profileId || "").toLowerCase() === "sr6211";
+      var lowPid = String(profileId || "").toLowerCase();
+      var isArm64Lite = lowPid === "sr6110" || lowPid === "sr6211";
+      var isPluginDaemonLite = lowPid === "e2633";
       return {
         tier: "lite_beta",
         can_plugin_rescue: true,
         can_ssh: true,
         can_manage_ssh_keys: true,
-        ssh_authorized_keys_path: "/status/zteplus-lite/ssh/authorized_keys",
+        ssh_authorized_keys_path: isPluginDaemonLite ? "/tmpapp/permanent/zteplus-lite/ssh/authorized_keys" : "/status/zteplus-lite/ssh/authorized_keys",
         can_install: true,
         install_product: isArm64Lite ? "zteplus-lite-arm64" : "zteplus-lite",
         lite_artifact_name: isArm64Lite ? "zteplus-lite-arm64.xz" : "zteplus-lite-arm5.xz",
@@ -1937,7 +2176,7 @@
       if (rawSel === "sr6001t" || rawSel === "e2631t") {
         return defaultCapabilitiesForTier("tier1_config", rawSel);
       }
-      if (rawSel === "e2631" || rawSel === "sr6105" || rawSel === "sr6110" || rawSel === "sr6211") {
+      if (rawSel === "e2631" || rawSel === "e2633" || rawSel === "sr6105" || rawSel === "sr6110" || rawSel === "sr6211") {
         return defaultCapabilitiesForTier("lite_beta", rawSel);
       }
       if (rawSel === "be5100" || rawSel === "sr7011" || rawSel === "sr7110" || rawSel === "sr7115" || rawSel === "sr7310" || rawSel === "sr7410" || rawSel === "sr7420" || rawSel === "sr1010") {
@@ -1991,8 +2230,11 @@
 
     var descEl = $("install-card-desc");
     if (descEl) {
+      var liteDir = (caps && String(caps.ssh_authorized_keys_path || "").indexOf("/tmpapp/") === 0)
+        ? "/tmpapp/permanent/zteplus-lite"
+        : "/status/zteplus-lite";
       descEl.textContent = isLite
-        ? "在 /status/zteplus-lite 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
+        ? "在 " + liteDir + " 隔离目录安装轻量增强控制台，不修改原厂系统分区。"
         : (caps && !caps.can_install
           ? capabilityBlockedReason(caps)
           : "在路由器扩展空间安装增强控制台，不修改原厂系统分区。");
@@ -2156,10 +2398,12 @@
     var telnetOpen = !!(d && d.telnet && d.telnet.enabled);
     var restoreCfgVal = $("restoreConfig") ? $("restoreConfig").value.trim() : "";
     var switches = (d && Array.isArray(d.upgrade_switches)) ? d.upgrade_switches : [];
-    var upgradeAllLocked = upgradeSwitchesComplete(switches) && switches.every(function (sw) { return sw.value === "0"; });
+    var upgradeAllLocked = upgradeSwitchesComplete(switches, d) && switches.every(function (sw) { return sw.value === "0"; });
 
     var stdBtns = document.querySelectorAll('button[data-action="restore-standard"]');
     var liteBeta = isLiteBeta(d);
+    var liteMount = flashMountForInspect(d);
+    var liteDir = isPluginDaemonLiteInspect(d) ? "/tmpapp/permanent/zteplus-lite" : "/status/zteplus-lite";
     var panelDefAbsent = loggedIn && !zteInstalled && !zteRunning && (liteBeta ? sshAuthed : (sshAuthed || !sshOpen));
     for (var s = 0; s < stdBtns.length; s++) {
       var sb = stdBtns[s];
@@ -2172,7 +2416,7 @@
       } else if (liteBeta && !sshAuthed && !zteInstalled && !zteRunning) {
         sb.textContent = "仅卸载面板（清理残留）";
         sb.disabled = !!state.busy;
-        sb.title = "未通过 SSH 读取 /status，若面板崩溃或重装提示空间不足可点此清理 /status/zteplus-lite";
+        sb.title = "未通过 SSH 读取 " + liteMount + "，若面板崩溃或重装提示空间不足可点此清理 " + liteDir;
       } else {
         sb.textContent = "仅卸载面板（免重启）";
         sb.disabled = !!state.busy;
@@ -2251,8 +2495,11 @@
     }
   }
 
-  function upgradeSwitchesComplete(switches) {
-    return ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "TimeUpgrade.TimerSwitch", "Upgrade.UpgradeUserCfgEn"].every(function (key) {
+  function upgradeSwitchesComplete(switches, data) {
+    var required = isPluginDaemonLiteInspect(data)
+      ? ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "CloudServer.RandomUpgrade", "Upgrade.UpgradeUserCfgEn"]
+      : ["CloudServer.AutoUpgrade", "CloudServer.ScheduledUpgrade", "TimeUpgrade.TimerSwitch", "Upgrade.UpgradeUserCfgEn"];
+    return required.every(function (key) {
       return switches.some(function (sw) { return sw.table + "." + sw.field === key && typeof sw.value === "string" && sw.value !== ""; });
     });
   }
@@ -2359,7 +2606,9 @@
         : (sshAuthed ? "Lite SSH 已就绪（可选安装轻量面板）" : "支持 ZTEPlus-Lite（Beta）轻量增强");
       text.textContent = isLiteARM64Product(liteCaps)
         ? "已适配 ARM64 轻量版（ZTEPlus-Lite ARM64 Beta）：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存与 /status 空间限制，不含 AI 原厂调优。"
-        : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。";
+        : (isPluginDaemonLiteInspect(data)
+          ? "已适配 E2633 轻量增强（ZTEPlus-Lite Beta）：包含持久公钥 SSH、加密 DoT/DoH DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL 与单槽扩展插件，存储于 /tmpapp/permanent/zteplus-lite 并经 /tmpapp/net/pluginDaemon 自启。受 32 位软浮点与内存限制，不含 AI MCP 与原厂调优。"
+          : "已适配 E2631 轻量版：包含持久公钥 SSH、加密 DoT DNS、通用域名过滤、IPv6 防逃逸、自定义 Hosts、WOL、单槽扩展插件/在线脚本与可选停用原厂 UU 插件。受内存限制，不含 AI 原厂调优。");
       if (!zteRunning) {
         $("preset-full").classList.add("recommended");
       }
@@ -2795,7 +3044,7 @@
         if (data.upgrade_switches[i].value !== "0") { openSwitches++; }
       }
     }
-    var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches);
+    var incomplete = totalSwitches > 0 && !upgradeSwitchesComplete(data.upgrade_switches, data);
     var upgLabel = incomplete ? "读取不完整" : totalSwitches === 0
       ? (sshAuthed ? "未读取" : "需 SSH 检测")
       : (openSwitches === 0 ? ("已全部关闭 (" + totalSwitches + "/" + totalSwitches + ")") : ("开启 (" + openSwitches + "/" + totalSwitches + " 项)"));
@@ -3996,6 +4245,14 @@
           }
         }
         var after = [refreshFiles(), refreshBackups(), discoverLocal(false)];
+        if (!res._noop && (kind === "backup" || kind === "ssh" || kind === "quick-ssh" || kind === "quick-full" || kind === "install")) {
+          var syncAfter = Promise.all([after[0], after[1], after[2]]).then(function () {
+            if (state.extBackup && state.extBackup.bound && state.extBackup.autoSync) {
+              triggerExternalBackupSync(true);
+            }
+          });
+          after.push(syncAfter);
+        }
         if (shouldRefreshInspect && !res._noop) {
           var inspectPromise = quietInspect(refreshDelay, { upgrade: kind === "upgrade-router" }).then(function (checked) {
             if (!lastInspectLoggedIn()) {
@@ -4729,12 +4986,15 @@
         var seenKeys = Object.create(null);
         var latestDownloadPath = "";
 
-        function addKeyItem(label, path, isLegacy) {
+        function addKeyItem(label, path, isLegacy, downloadURL) {
           if (!keys) { return; }
           var norm = path.toLowerCase();
           if (seenKeys[norm]) { return; }
           seenKeys[norm] = true;
           var li = document.createElement("li");
+          li.className = "key-item";
+          var main = document.createElement("div");
+          main.className = "key-item-main";
           var btn = document.createElement("button");
           btn.type = "button";
           btn.className = "pick-item";
@@ -4747,12 +5007,22 @@
             appendLog("已选用密钥：" + path);
             if (state.connected && !state.busy) { runInspect(); }
           });
-          li.appendChild(btn);
+          main.appendChild(btn);
           if (isLegacy) {
             var tag = document.createElement("span");
             tag.className = "legacy-tag";
             tag.textContent = "旧目录";
-            li.appendChild(tag);
+            main.appendChild(tag);
+          }
+          li.appendChild(main);
+          if (downloadURL && state.capabilities.download_supported) {
+            var exp = document.createElement("a");
+            exp.className = "btn-link ghost tiny key-export-btn";
+            exp.href = downloadURL;
+            exp.setAttribute("download", label || "zteplus_ed25519");
+            exp.title = "导出此 SSH 私钥文件（未加密，请妥善保管）";
+            exp.textContent = "导出";
+            li.appendChild(exp);
           }
           keys.appendChild(li);
           kCount++;
@@ -4764,7 +5034,7 @@
               latestDownloadPath = it.download_path;
             }
           } else {
-            addKeyItem(it.name, it.path, !!it.legacy);
+            addKeyItem(it.name, it.path, !!it.legacy, it.download_url || "");
           }
         });
 
@@ -5625,15 +5895,28 @@
     }
 
     document.addEventListener("click", function (ev) {
-      if (state.cookieAuthOK || !sessionToken) { return; }
+      if (ev.defaultPrevented) { return; }
       var target = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
       if (!target) { return; }
       var href = target.getAttribute("href") || "";
       if (href.indexOf("/api/backups/download") !== 0 &&
           href.indexOf("/api/migration/export") !== 0 &&
+          href.indexOf("/api/keys/download") !== 0 &&
           href.indexOf("/api/diagnostics") !== 0) {
         return;
       }
+      var bridge = getMobileBridge();
+      if (bridge && typeof bridge.saveExport === "function") {
+        ev.preventDefault();
+        bridge.saveExport(href);
+        return;
+      }
+      if (isSandboxStorage()) {
+        // Mobile sandbox WebViews (Android WebView & iOS WKWebView) block blob: downloads;
+        // keep the loopback href so the native download handler serves it directly.
+        return;
+      }
+      if (state.cookieAuthOK || !sessionToken) { return; }
       ev.preventDefault();
       downloadAuthenticatedLink(href, target.getAttribute("download") || "");
     });
@@ -6050,50 +6333,12 @@
     }
     if ($("btn-export-migration")) {
       $("btn-export-migration").addEventListener("click", function (e) {
-        var btn = $("btn-export-migration");
-        var hasCleanStock = (state.backups || []).some(function (b) {
-          return b && (b.clean_stock !== false || b.stock_uu_pending === true);
-        });
-        var d = state.discovered || {};
-        var workDirNorm = String(d.work_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-        var keysDirNorm = String(d.keys_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-        var uploadsPrefix = workDirNorm ? (workDirNorm + "/uploads/") : "";
-        var activeKeyRaw = ($("sshKey") && $("sshKey").value || "").trim();
-        var activeKeyNorm = activeKeyRaw.replace(/\\/g, "/");
-        var activeUploadedName = "";
-        if (uploadsPrefix && activeKeyNorm.toLowerCase().indexOf(uploadsPrefix) === 0) {
-          var rest = activeKeyNorm.slice(uploadsPrefix.length);
-          if (rest && rest.indexOf("/") === -1) {
-            activeUploadedName = rest;
-          }
-        }
-        var managedKeyCount = 0;
-        var uploadedKeyCount = 0;
-        (Array.isArray(d.ssh_keys) ? d.ssh_keys : []).forEach(function (k) {
-          var p = String(k && k.path || "").replace(/\\/g, "/").toLowerCase();
-          if (keysDirNorm && p.indexOf(keysDirNorm + "/") === 0) {
-            managedKeyCount++;
-          } else if (uploadsPrefix && p.indexOf(uploadsPrefix) === 0) {
-            uploadedKeyCount++;
-          }
-        });
-        var hasExportableKeys = managedKeyCount > 0 || !!activeUploadedName;
-        var exportHref = "/api/migration/export?active_key_file=" + encodeURIComponent(activeUploadedName || "");
-        btn.setAttribute("href", exportHref);
-        if (!hasCleanStock && !hasExportableKeys) {
-          if (e && typeof e.preventDefault === "function") { e.preventDefault(); }
-          if (uploadedKeyCount > 0) {
-            showToast("请先在连接设置中选中已上传的 SSH 私钥，再导出迁移包", "warn");
-          } else {
-            showToast("暂无可导出的纯净原厂备份或私钥，请先备份配置", "warn");
-          }
-          return;
-        }
-        if (activeKeyRaw && !activeUploadedName && managedKeyCount === 0 && !(keysDirNorm && activeKeyNorm.toLowerCase().indexOf(keysDirNorm + "/") === 0)) {
-          appendLog("提示：当前选用的外部 SSH 私钥不在工具箱数据目录中，迁移包不会自动打包外部目录私钥，换机请单独携带该私钥。");
-        } else if (!activeUploadedName && managedKeyCount === 0 && uploadedKeyCount > 0) {
-          appendLog("提示：本次迁移包仅包含配置备份；如需一并导出手动上传的 SSH 私钥，请先在连接设置中选用该私钥后再导出。");
-        }
+        handleMigrationExportClick(e, $("btn-export-migration"));
+      });
+    }
+    if ($("btn-files-export-migration")) {
+      $("btn-files-export-migration").addEventListener("click", function (e) {
+        handleMigrationExportClick(e, $("btn-files-export-migration"));
       });
     }
     if ($("btn-import-migration")) {
@@ -6101,6 +6346,42 @@
         if ($("migration-upload-input")) { $("migration-upload-input").click(); }
       });
     }
+    if ($("btn-files-import-migration")) {
+      $("btn-files-import-migration").addEventListener("click", function () {
+        if ($("migration-upload-input")) { $("migration-upload-input").click(); }
+      });
+    }
+    if ($("btn-ext-pick-dir")) {
+      $("btn-ext-pick-dir").addEventListener("click", function () {
+        var bridge = getMobileBridge();
+        if (bridge && typeof bridge.pickExternalDir === "function") {
+          bridge.pickExternalDir();
+        }
+      });
+    }
+    if ($("btn-ext-sync-now")) {
+      $("btn-ext-sync-now").addEventListener("click", function () {
+        triggerExternalBackupSync(false);
+      });
+    }
+    if ($("btn-ext-clear-dir")) {
+      $("btn-ext-clear-dir").addEventListener("click", function () {
+        var bridge = getMobileBridge();
+        if (bridge && typeof bridge.clearExternalDir === "function") {
+          bridge.clearExternalDir();
+        }
+      });
+    }
+    if ($("chk-ext-auto-sync")) {
+      $("chk-ext-auto-sync").addEventListener("change", function () {
+        var bridge = getMobileBridge();
+        if (bridge && typeof bridge.setExternalAutoSync === "function") {
+          bridge.setExternalAutoSync(!!$("chk-ext-auto-sync").checked);
+        }
+        refreshAndroidExternalBackup();
+      });
+    }
+    refreshAndroidExternalBackup();
     if ($("ssh-authkeys-details")) {
       $("ssh-authkeys-details").addEventListener("toggle", function () {
         if (!$("ssh-authkeys-details").open) { return; }
